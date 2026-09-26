@@ -1,0 +1,55 @@
+schema: spec-driven
+
+context: |
+  Tech stack: Rust (2024 edition), Tokio runtime, Cargo package manager
+  Architecture: Always-on local voice assistant daemon (KTV-Daemon)
+  Components: PipeWire I/O (cpal/rodio), ONNX Runtime (openWakeWord/Silero VAD), Whisper STT, Qwen 2.5 3B LLM, Piper+RVC TTS
+  Integration: Niri IPC, Kitty Remote Control, Unix Domain Socket for DankMaterialShell widget
+  Testing & Quality: Cargo test, Clippy, rustfmt, Strict TDD enabled
+
+testing:
+  strict_tdd: true
+  runner:
+    command: cargo test
+    framework: cargo-test
+  layers:
+    unit:
+      available: true
+      tool: cargo test --lib
+    integration:
+      available: true
+      tool: cargo test --test '*'
+    e2e:
+      available: false
+      tool: null
+  coverage:
+    available: false
+    command: null
+  quality:
+    linter: cargo clippy --all-targets -- -D warnings
+    type_checker: cargo check
+    formatter: cargo fmt --check
+
+rules:
+  proposal:
+    - Include rollback plan for risky changes
+  specs:
+    - Use Given/When/Then for scenarios
+    - Use RFC 2119 keywords (MUST, SHALL, SHOULD, MAY)
+  design:
+    - Include sequence diagrams for complex flows
+    - Document architecture decisions with rationale
+  tasks:
+    - Group by phase, use hierarchical numbering
+    - Keep tasks completable in one session
+  apply:
+    guidelines:
+      - Follow existing code patterns and idiomatic Rust conventions
+    tdd: true
+    test_command: cargo test
+  verify:
+    test_command: cargo test
+    build_command: cargo check
+    coverage_threshold: 0
+  archive:
+    - Warn before merging destructive deltas
