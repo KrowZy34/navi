@@ -2,24 +2,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use teto_assistant::audio::buffer::AudioRingBuffer;
 use teto_assistant::audio::source::{AudioSource, CpalAudioSource};
-use teto_assistant::cognitive::MockLlmClient;
+use teto_assistant::cognitive::OllamaLlmClient;
 use teto_assistant::cognitive::engine::CognitiveEngine;
 use teto_assistant::desktop::disambiguate::TerminalDisambiguator;
 use teto_assistant::desktop::kitty::CliKittyClient;
 use teto_assistant::desktop::niri::CliNiriClient;
 use teto_assistant::detector::accumulator::SpeechAccumulator;
 use teto_assistant::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
-use teto_assistant::detector::vad::{MockVadDetector, VAD_CHUNK_SIZE};
+use teto_assistant::detector::vad::{EnergyVadDetector, VAD_CHUNK_SIZE};
 use teto_assistant::detector::wakeword::MockWakeWordDetector;
 use teto_assistant::fsm::engine::DaemonFsm;
 use teto_assistant::fsm::state::{Event, State};
 use teto_assistant::ipc::{IpcCommand, UnixIpcServer};
 use teto_assistant::memory::sqlite::SqliteMemoryStore;
 use teto_assistant::memory::traits::MemoryStore;
-use teto_assistant::playback::{AudioSink, MockAudioSink, PlaybackStatus};
-use teto_assistant::stt::MockSttEngine;
+use teto_assistant::playback::{AudioSink, CpalAudioSink, PlaybackStatus};
+use teto_assistant::stt::WhisperHttpSttEngine;
 use teto_assistant::stt::traits::{SttEngine, SttResult};
-use teto_assistant::synthesis::{MockTtsEngine, MockVoiceConverter, VoiceSynthesisEngine};
+use teto_assistant::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
 use teto_assistant::tools::registry::MockToolRegistry;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SqliteMemoryStore::new("memory.db")
             .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
     );
-    let stt_engine = Arc::new(MockSttEngine::with_default_text("Hola Teto"));
+    let stt_engine = Arc::new(WhisperHttpSttEngine::new("http://127.0.0.1:8089/inference"));
     let mut tool_registry = MockToolRegistry::new();
 
     // Register live disambiguator command execution into tool registry
@@ -122,16 +122,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let tool_registry = Arc::new(tool_registry);
-    let llm_client = MockLlmClient::with_default_response(
-        "¡Hola! Soy Kasane Teto, tu asistente de escritorio para Niri y Kitty.",
-    );
+    let llm_client = OllamaLlmClient::new("http://127.0.0.1:11434", "qwen2.5:3b");
     let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
 
     // Voice Synthesis & Playback Subsystem
-    let tts_engine = Arc::new(MockTtsEngine::new());
+    let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/home/edward".to_string());
+    let piper_model = format!(
+        "{}/.local/share/teto-assistant/models/es_ES-davefx-medium.onnx",
+        home_dir
+    );
+    let tts_engine = Arc::new(PiperTtsEngine::new(piper_model));
     let rvc_converter = Arc::new(MockVoiceConverter::new());
     let voice_engine = Arc::new(VoiceSynthesisEngine::new(tts_engine, rvc_converter));
-    let audio_sink = Arc::new(MockAudioSink::new());
+    let audio_sink = Arc::new(CpalAudioSink::new());
     let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
     // Phase 6: Unix Domain Socket IPC Server & Inbound Command Handler
@@ -203,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut sample_batch = [0.0f32; 160];
         let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE);
         let mut ww_detector = MockWakeWordDetector::new(0.60);
-        let mut vad_detector = MockVadDetector::new(0.50, 700);
+        let mut vad_detector = EnergyVadDetector::new(0.015, 700);
         let mut accumulator = SpeechAccumulator::default();
         let session_id = "daemon_session_active";
 
@@ -361,6 +364,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                     Err(e) => {
                                                         error!("Cognitive error: {}", e);
+                                                        let mut locked = fsm_task.lock().await;
+                                                        let _ = locked.dispatch(Event::Timeout);
                                                     }
                                                 }
                                             }

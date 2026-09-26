@@ -84,6 +84,39 @@ impl WhisperHttpSttEngine {
     }
 }
 
+fn pcm_to_wav_bytes(audio: &[f32], sample_rate: u32) -> Vec<u8> {
+    let mut pcm16 = Vec::with_capacity(audio.len() * 2);
+    for &sample in audio {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let s16 = (clamped * 32767.0) as i16;
+        pcm16.extend_from_slice(&s16.to_le_bytes());
+    }
+
+    let data_len = pcm16.len() as u32;
+    let riff_len = data_len + 36;
+    let byte_rate = sample_rate * 2;
+    let block_align: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let num_channels: u16 = 1;
+
+    let mut wav = Vec::with_capacity(44 + pcm16.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&num_channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm16);
+    wav
+}
+
 impl SttEngine for WhisperHttpSttEngine {
     fn transcribe(&self, audio: &[f32]) -> Result<SttResult, SttError> {
         if audio.len() < 1600 {
@@ -94,20 +127,22 @@ impl SttEngine for WhisperHttpSttEngine {
             return Ok(SttResult::NoSpeech);
         }
 
-        // Convert PCM f32 to raw bytes (16-bit signed integer format expected by whisper server)
-        let mut pcm16 = Vec::with_capacity(audio.len() * 2);
-        for &sample in audio {
-            let clamped = sample.clamp(-1.0, 1.0);
-            let s16 = (clamped * 32767.0) as i16;
-            pcm16.extend_from_slice(&s16.to_le_bytes());
-        }
+        let wav_bytes = pcm_to_wav_bytes(audio, 16000);
 
         let send_req = async {
+            let part = reqwest::multipart::Part::bytes(wav_bytes)
+                .file_name("audio.wav")
+                .mime_str("audio/wav")
+                .map_err(|e| SttError::TranscriptionFailed(e.to_string()))?;
+
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("response_format", "json");
+
             let resp = self
                 .client
                 .post(&self.endpoint)
-                .header("Content-Type", "application/octet-stream")
-                .body(pcm16)
+                .multipart(form)
                 .send()
                 .await
                 .map_err(|e| SttError::ServiceUnavailable(e.to_string()))?;

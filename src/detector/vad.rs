@@ -170,6 +170,60 @@ impl VadDetector for SileroVadDetector {
     }
 }
 
+/// Energy/RMS-based VAD detector for real-time speech boundary detection.
+#[derive(Debug)]
+pub struct EnergyVadDetector {
+    speech_threshold: f32,
+    silence_timeout_ms: u32,
+    active_speech: bool,
+    silence_duration_ms: u32,
+}
+
+impl EnergyVadDetector {
+    pub fn new(rms_threshold: f32, silence_timeout_ms: u32) -> Self {
+        Self {
+            speech_threshold: rms_threshold,
+            silence_timeout_ms,
+            active_speech: false,
+            silence_duration_ms: 0,
+        }
+    }
+}
+
+impl Default for EnergyVadDetector {
+    fn default() -> Self {
+        Self::new(0.015, 700)
+    }
+}
+
+impl VadDetector for EnergyVadDetector {
+    fn process_chunk(&mut self, chunk: &[f32; 512]) -> Result<VadStatus, VadError> {
+        let sum_sq: f32 = chunk.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / 512.0).sqrt();
+
+        if rms >= self.speech_threshold {
+            self.active_speech = true;
+            self.silence_duration_ms = 0;
+            Ok(VadStatus::Speech {
+                probability: (rms / (self.speech_threshold * 2.0)).min(1.0),
+            })
+        } else {
+            self.silence_duration_ms += CHUNK_DURATION_MS;
+            let speech_ended =
+                self.active_speech && (self.silence_duration_ms >= self.silence_timeout_ms);
+            Ok(VadStatus::Silence {
+                duration_ms: self.silence_duration_ms,
+                speech_ended,
+            })
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active_speech = false;
+        self.silence_duration_ms = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
