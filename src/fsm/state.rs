@@ -32,10 +32,14 @@ impl State {
 
             // Listening state transitions
             (State::Listening, Event::SpeechEnd) => Ok(State::Thinking),
+            (State::Listening, Event::Timeout) => Ok(State::Idle),
+            (State::Listening, Event::Rejected) => Ok(State::Idle),
 
             // Thinking state transitions
             (State::Thinking, Event::ResponseReady) => Ok(State::Speaking),
             (State::Thinking, Event::ConfirmationRequired { .. }) => Ok(State::Confirming),
+            (State::Thinking, Event::Timeout) => Ok(State::Idle),
+            (State::Thinking, Event::Rejected) => Ok(State::Idle),
 
             // Confirming state transitions
             (State::Confirming, Event::Confirmed) => Ok(State::Thinking),
