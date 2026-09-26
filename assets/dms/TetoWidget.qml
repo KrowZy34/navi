@@ -1,17 +1,19 @@
-import QtQuick 2.15
-import QtQuick.Layouts 1.15
-import QtQuick.Controls 2.15
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Common
+import qs.Widgets
+import qs.Services
+import qs.Modules.Plugins
 
-Item {
+PluginComponent {
     id: root
-    width: 44
-    height: 32
+    pluginId: "tetoAssistant"
+    pluginService: PluginService
 
-    // Current assistant state: "offline", "idle", "listening", "thinking", "speaking", "confirming"
-    property string assistantState: "offline"
-    property string socketPath: (typeof DankShell !== "undefined" && DankShell.env)
-        ? DankShell.env("XDG_RUNTIME_DIR") + "/teto.sock"
-        : "/run/user/1000/teto.sock"
+    property string assistantState: "idle"
     property bool isConnected: false
 
     // Color palette matching Kasane Teto persona
@@ -23,199 +25,160 @@ Item {
     readonly property color colorConfirmingAmber: "#e17055"
     readonly property color colorOfflineGray: "#636e72"
 
-    function sendSocketCommand(cmd) {
-        if (!isConnected && typeof DankSocket === "undefined") {
-            console.log("[TetoWidget] Mock sending command:", cmd);
-            return;
-        }
-        try {
-            var payload = JSON.stringify({ command: cmd }) + "\n";
-            if (typeof DankSocket !== "undefined") {
-                DankSocket.write(payload);
+    // Real-time socket stream reader
+    Process {
+        id: socketListener
+        command: ["socat", "-", "UNIX-CONNECT:/run/user/1000/teto.sock"]
+        running: true
+
+        stdout: SplitParser {
+            onRead: data => {
+                try {
+                    const msg = JSON.parse(data.trim());
+                    if (msg.event === "state_changed" && msg.state) {
+                        root.assistantState = msg.state.toLowerCase();
+                        root.isConnected = true;
+                    }
+                } catch(e) {}
             }
-        } catch (e) {
-            console.error("[TetoWidget] Error sending command:", e);
+        }
+
+        onRunningChanged: {
+            if (!running) {
+                root.isConnected = false;
+                reconnectTimer.restart();
+            } else {
+                root.isConnected = true;
+            }
         }
     }
 
-    function onSocketMessage(line) {
-        try {
-            var msg = JSON.parse(line.trim());
-            if (msg.event === "state_changed" && msg.state) {
-                assistantState = msg.state.toLowerCase();
-                isConnected = true;
-            }
-        } catch (e) {
-            console.error("[TetoWidget] Malformed JSON received:", e);
-        }
-    }
-
-    // Auto-reconnect timer (2.5s interval)
     Timer {
         id: reconnectTimer
-        interval: 2500
-        running: !isConnected
-        repeat: true
+        interval: 2000
+        running: !socketListener.running
+        repeat: false
         onTriggered: {
-            // Attempt socket reconnect
-            if (typeof DankSocket !== "undefined") {
-                DankSocket.connectTo(socketPath);
-            }
+            socketListener.running = true;
         }
     }
 
-    Rectangle {
-        id: widgetBackground
-        anchors.fill: parent
-        radius: 8
-        color: {
-            switch (assistantState) {
-                case "listening": return Qt.rgba(9/255, 132/255, 227/255, 0.2);
-                case "thinking": return Qt.rgba(108/255, 92/255, 231/255, 0.2);
-                case "speaking": return Qt.rgba(0/255, 206/255, 201/255, 0.2);
-                case "confirming": return Qt.rgba(225/255, 112/255, 85/255, 0.25);
-                case "idle": return Qt.rgba(232/255, 67/255, 147/255, 0.15);
-                default: return "transparent";
-            }
+    pillClickAction: function() {
+        if (root.assistantState === "idle") {
+            root.sendCommand("trigger_wake");
+        } else if (root.assistantState === "confirming") {
+            root.sendCommand("confirm");
+        } else {
+            root.sendCommand("cancel");
         }
-        border.color: {
-            switch (assistantState) {
-                case "confirming": return colorConfirmingAmber;
-                case "listening": return colorListeningBlue;
-                default: return "transparent";
-            }
-        }
-        border.width: assistantState === "confirming" ? 1 : 0
-        Behavior on color { ColorAnimation { duration: 200 } }
+    }
 
-        // Mascot Icon / State Representation
+    pillRightClickAction: function() {
+        root.sendCommand("cancel");
+    }
+
+    function sendCommand(cmd) {
+        cmdProcess.command = ["sh", "-c", "echo '{\"command\":\"" + cmd + "\"}' | /usr/bin/socat - UNIX-CONNECT:/run/user/1000/teto.sock"];
+        cmdProcess.running = true;
+    }
+
+    Process {
+        id: cmdProcess
+        command: ["sh", "-c", ""]
+        running: false
+        onExited: function(exitCode, exitStatus) {
+            cmdProcess.running = false;
+        }
+    }
+
+    // Pill for DankBar
+    horizontalBarPill: Component {
         Item {
-            id: mascotContainer
-            anchors.centerIn: parent
-            width: 24
-            height: 24
+            implicitWidth: pillContent.implicitWidth + Theme.spacingM * 2
+            implicitHeight: parent ? parent.height : 32
 
-            // Base Teto Silhouette / Icon
-            Text {
-                id: mascotText
-                anchors.centerIn: parent
-                text: "🥖" // Mascot Baguette / Teto Persona Icon
-                font.pixelSize: 16
-                opacity: assistantState === "offline" ? 0.35 : 1.0
-            }
-
-            // Listening: Glowing Wave Ring
             Rectangle {
-                id: listeningWave
-                anchors.centerIn: parent
-                width: 24
-                height: 24
-                radius: 12
-                color: "transparent"
-                border.color: colorListeningBlue
-                border.width: 2
-                visible: assistantState === "listening"
-
-                SequentialAnimation on scale {
-                    running: assistantState === "listening"
-                    loops: Animation.Infinite
-                    NumberAnimation { from: 0.8; to: 1.4; duration: 600; easing.type: Easing.OutQuad }
-                    NumberAnimation { from: 1.4; to: 0.8; duration: 600; easing.type: Easing.InQuad }
-                }
-            }
-
-            // Thinking: Cognitive Rotation Spinner
-            Item {
-                id: thinkingSpinner
                 anchors.fill: parent
-                visible: assistantState === "thinking"
-
-                Rectangle {
-                    width: 4
-                    height: 4
-                    radius: 2
-                    color: colorThinkingPurple
-                    anchors.top: parent.top
-                    anchors.horizontalCenter: parent.horizontalCenter
+                anchors.margins: 3
+                radius: Theme.cornerRadius
+                color: {
+                    switch (root.assistantState) {
+                        case "listening": return Qt.rgba(9/255, 132/255, 227/255, 0.25);
+                        case "thinking": return Qt.rgba(108/255, 92/255, 231/255, 0.25);
+                        case "speaking": return Qt.rgba(0/255, 206/255, 201/255, 0.25);
+                        case "confirming": return Qt.rgba(225/255, 112/255, 85/255, 0.35);
+                        default: return root.isConnected ? Qt.rgba(232/255, 67/255, 147/255, 0.15) : Qt.rgba(99/255, 110/255, 114/255, 0.15);
+                    }
                 }
-
-                RotationAnimation on rotation {
-                    running: assistantState === "thinking"
-                    loops: Animation.Infinite
-                    from: 0
-                    to: 360
-                    duration: 900
+                border.color: {
+                    switch (root.assistantState) {
+                        case "listening": return root.colorListeningBlue;
+                        case "thinking": return root.colorThinkingPurple;
+                        case "speaking": return root.colorSpeakingTeal;
+                        case "confirming": return root.colorConfirmingAmber;
+                        default: return root.isConnected ? root.colorTetoPink : "transparent";
+                    }
                 }
-            }
+                border.width: root.assistantState !== "idle" && root.assistantState !== "offline" ? 1.5 : 0
 
-            // Speaking: Animated Soundwave Bars
-            Row {
-                id: speakingWave
-                anchors.bottom: parent.bottom
-                anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 2
-                visible: assistantState === "speaking"
+                Behavior on color { ColorAnimation { duration: 150 } }
+                Behavior on border.color { ColorAnimation { duration: 150 } }
 
-                Repeater {
-                    model: 3
-                    Rectangle {
-                        width: 2
-                        height: 6 + (index * 4)
-                        radius: 1
-                        color: colorSpeakingTeal
-                        SequentialAnimation on height {
-                            running: assistantState === "speaking"
-                            loops: Animation.Infinite
-                            NumberAnimation { from: 4; to: 12; duration: 250 + (index * 80) }
-                            NumberAnimation { from: 12; to: 4; duration: 250 + (index * 80) }
+                Row {
+                    id: pillContent
+                    anchors.centerIn: parent
+                    spacing: Theme.spacingS
+
+                    DankIcon {
+                        name: {
+                            switch (root.assistantState) {
+                                case "listening": return "hearing";
+                                case "thinking": return "psychology";
+                                case "speaking": return "record_voice_over";
+                                case "confirming": return "warning";
+                                default: return root.isConnected ? "mic" : "mic_off";
+                            }
                         }
+                        size: 16
+                        color: {
+                            switch (root.assistantState) {
+                                case "listening": return root.colorListeningBlue;
+                                case "thinking": return root.colorThinkingPurple;
+                                case "speaking": return root.colorSpeakingTeal;
+                                case "confirming": return root.colorConfirmingAmber;
+                                default: return root.isConnected ? root.colorTetoPink : root.colorOfflineGray;
+                            }
+                        }
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    StyledText {
+                        text: {
+                            switch (root.assistantState) {
+                                case "listening": return "Escuchando...";
+                                case "thinking": return "Pensando...";
+                                case "speaking": return "Hablando";
+                                case "confirming": return "¿Confirmar?";
+                                default: return root.isConnected ? "Teto" : "Teto (Off)";
+                            }
+                        }
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: root.assistantState !== "idle" ? Font.Bold : Font.Normal
+                        color: {
+                            switch (root.assistantState) {
+                                case "listening": return root.colorListeningBlue;
+                                case "thinking": return root.colorThinkingPurple;
+                                case "speaking": return root.colorSpeakingTeal;
+                                case "confirming": return root.colorConfirmingAmber;
+                                default: return root.isConnected ? Theme.surfaceText : Theme.surfaceVariantText;
+                            }
+                        }
+                        anchors.verticalCenter: parent.verticalCenter
                     }
                 }
             }
         }
     }
 
-    // Interactive Click & Tap Handler (REQ-DW-002)
-    MouseArea {
-        id: clickArea
-        anchors.fill: parent
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
-        cursorShape: Qt.PointingHandCursor
-
-        onClicked: {
-            if (mouse.button === Qt.LeftButton) {
-                switch (assistantState) {
-                    case "idle":
-                    case "offline":
-                        sendSocketCommand("trigger_wake");
-                        break;
-                    case "listening":
-                    case "speaking":
-                        sendSocketCommand("cancel");
-                        break;
-                    case "confirming":
-                        sendSocketCommand("confirm");
-                        break;
-                }
-            } else if (mouse.button === Qt.RightButton) {
-                if (assistantState === "confirming") {
-                    sendSocketCommand("cancel");
-                }
-            }
-        }
-    }
-
-    ToolTip.visible: clickArea.containsMouse
-    ToolTip.delay: 400
-    ToolTip.text: {
-        switch (assistantState) {
-            case "idle": return "Kasane Teto (Idle) — Click to wake";
-            case "listening": return "Listening... Click to cancel";
-            case "thinking": return "Thinking...";
-            case "speaking": return "Speaking... Click to cancel";
-            case "confirming": return "Confirmation Required — Left: Confirm | Right: Cancel";
-            case "offline": return "KTV-Daemon Offline (teto.sock)";
-            default: return "Kasane Teto Assistant";
-        }
-    }
+    verticalBarPill: horizontalBarPill
 }
