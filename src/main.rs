@@ -1,14 +1,21 @@
 use std::sync::Arc;
 use teto_assistant::audio::buffer::AudioRingBuffer;
 use teto_assistant::audio::source::{AudioSource, CpalAudioSource};
+use teto_assistant::cognitive::MockLlmClient;
+use teto_assistant::cognitive::engine::CognitiveEngine;
 use teto_assistant::detector::accumulator::SpeechAccumulator;
 use teto_assistant::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
 use teto_assistant::detector::vad::{MockVadDetector, VAD_CHUNK_SIZE};
 use teto_assistant::detector::wakeword::MockWakeWordDetector;
 use teto_assistant::fsm::engine::DaemonFsm;
 use teto_assistant::fsm::state::{Event, State};
+use teto_assistant::memory::sqlite::SqliteMemoryStore;
+use teto_assistant::memory::traits::MemoryStore;
+use teto_assistant::stt::MockSttEngine;
+use teto_assistant::stt::traits::{SttEngine, SttResult};
+use teto_assistant::tools::registry::MockToolRegistry;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,14 +49,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
+    // Cognitive Subsystem components
+    let memory_store = Arc::new(
+        SqliteMemoryStore::new("memory.db")
+            .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
+    );
+    let stt_engine = Arc::new(MockSttEngine::with_default_text("Hola Teto"));
+    let tool_registry = Arc::new(MockToolRegistry::new());
+    let llm_client = MockLlmClient::with_default_response(
+        "¡Hola! Soy Kasane Teto, ¿en qué te puedo ayudar hoy?",
+    );
+    let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
+
     // Ingestion worker consuming resampled audio from ring buffer
     let fsm_ingest = Arc::clone(&fsm);
+    let stt_ingest = Arc::clone(&stt_engine);
+    let cog_ingest = Arc::clone(&cognitive_engine);
+    let mem_ingest = Arc::clone(&memory_store);
+
     let ingestion_worker = tokio::spawn(async move {
         let mut sample_batch = [0.0f32; 160];
         let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE);
         let mut ww_detector = MockWakeWordDetector::new(0.60);
         let mut vad_detector = MockVadDetector::new(0.50, 700);
         let mut accumulator = SpeechAccumulator::default();
+        let session_id = "daemon_session_active";
 
         loop {
             let read = AudioRingBuffer::read_samples(&mut rx, &mut sample_batch);
@@ -94,9 +118,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "Speech boundary detected (cutoff @ 700ms silence). Flushing speech buffer ({} samples).",
                                         accumulator.len()
                                     );
-                                    let _speech_samples = accumulator.flush();
+                                    let speech_samples = accumulator.flush();
                                     let mut locked = fsm_ingest.lock().await;
                                     let _ = locked.dispatch(Event::SpeechEnd);
+
+                                    // Spawn cognitive task for Thinking state
+                                    let fsm_task = Arc::clone(&fsm_ingest);
+                                    let stt_task = Arc::clone(&stt_ingest);
+                                    let cog_task = Arc::clone(&cog_ingest);
+                                    let mem_task = Arc::clone(&mem_ingest);
+
+                                    tokio::spawn(async move {
+                                        info!("Transcribing speech buffer via SttEngine...");
+                                        match stt_task.transcribe(&speech_samples) {
+                                            Ok(SttResult::Text(transcript)) => {
+                                                info!("Transcript recognized: '{}'", transcript);
+                                                let _ = mem_task.add_turn(
+                                                    session_id,
+                                                    "user",
+                                                    &transcript,
+                                                );
+
+                                                let history = mem_task
+                                                    .get_turns(session_id, 10)
+                                                    .unwrap_or_default();
+
+                                                match cog_task.process(&history, &transcript).await
+                                                {
+                                                    Ok(response) => {
+                                                        info!(
+                                                            "Cognitive response ready: '{}'",
+                                                            response
+                                                        );
+                                                        let _ = mem_task.add_turn(
+                                                            session_id,
+                                                            "assistant",
+                                                            &response,
+                                                        );
+                                                        let mut locked = fsm_task.lock().await;
+                                                        let _ =
+                                                            locked.dispatch(Event::ResponseReady);
+                                                    }
+                                                    Err(e) => {
+                                                        error!("Cognitive error: {}", e);
+                                                    }
+                                                }
+                                            }
+                                            Ok(SttResult::NoSpeech) => {
+                                                info!(
+                                                    "STT detected silence or non-speech. Returning to Idle."
+                                                );
+                                                let mut locked = fsm_task.lock().await;
+                                                // From Thinking, rejected/timeout transitions to Idle
+                                                let _ = locked.dispatch(Event::Timeout);
+                                            }
+                                            Err(e) => {
+                                                warn!("STT error: {}", e);
+                                                let mut locked = fsm_task.lock().await;
+                                                let _ = locked.dispatch(Event::Timeout);
+                                            }
+                                        }
+                                    });
+
                                     break;
                                 }
                                 Ok(_) => {}
