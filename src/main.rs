@@ -14,10 +14,13 @@ use teto_assistant::fsm::engine::DaemonFsm;
 use teto_assistant::fsm::state::{Event, State};
 use teto_assistant::memory::sqlite::SqliteMemoryStore;
 use teto_assistant::memory::traits::MemoryStore;
+use teto_assistant::playback::{AudioSink, MockAudioSink, PlaybackStatus};
 use teto_assistant::stt::MockSttEngine;
 use teto_assistant::stt::traits::{SttEngine, SttResult};
+use teto_assistant::synthesis::{MockTtsEngine, MockVoiceConverter, VoiceSynthesisEngine};
 use teto_assistant::tools::registry::MockToolRegistry;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -97,11 +100,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
 
+    // Voice Synthesis & Playback Subsystem
+    let tts_engine = Arc::new(MockTtsEngine::new());
+    let rvc_converter = Arc::new(MockVoiceConverter::new());
+    let voice_engine = Arc::new(VoiceSynthesisEngine::new(tts_engine, rvc_converter));
+    let audio_sink = Arc::new(MockAudioSink::new());
+    let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
     // Ingestion worker consuming resampled audio from ring buffer
     let fsm_ingest = Arc::clone(&fsm);
     let stt_ingest = Arc::clone(&stt_engine);
     let cog_ingest = Arc::clone(&cognitive_engine);
     let mem_ingest = Arc::clone(&memory_store);
+    let voice_ingest = Arc::clone(&voice_engine);
+    let sink_ingest = Arc::clone(&audio_sink);
+    let cancel_ingest = Arc::clone(&current_playback_cancel);
 
     let ingestion_worker = tokio::spawn(async move {
         let mut sample_batch = [0.0f32; 160];
@@ -120,8 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 match current_state {
-                    State::Idle | State::Speaking => {
-                        // Wake word evaluation (and barge-in interruption during Speaking)
+                    State::Idle => {
                         if let Ok(WakeWordStatus::Detected { confidence }) =
                             ww_detector.process_frame(&sample_batch[..read])
                         {
@@ -129,6 +141,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Wake word 'Oye Teto' detected (confidence: {:.2})",
                                 confidence
                             );
+                            let mut locked = fsm_ingest.lock().await;
+                            let _ = locked.dispatch(Event::WakeWordDetected);
+                            accumulator.clear();
+                            vad_chunk_buffer.clear();
+                            vad_detector.reset();
+                        }
+                    }
+                    State::Speaking => {
+                        // Instant Barge-In interruption (<20ms)
+                        if let Ok(WakeWordStatus::Detected { confidence }) =
+                            ww_detector.process_frame(&sample_batch[..read])
+                        {
+                            info!(
+                                "Barge-in wake word detected while Speaking (confidence: {:.2}). Halting playback.",
+                                confidence
+                            );
+                            // 1. Cancel playback stream immediately
+                            let mut cancel_guard = cancel_ingest.lock().await;
+                            if let Some(token) = cancel_guard.take() {
+                                token.cancel();
+                            }
+                            // 2. Dispatch WakeWordDetected -> transitions FSM from Speaking to Listening
                             let mut locked = fsm_ingest.lock().await;
                             let _ = locked.dispatch(Event::WakeWordDetected);
                             accumulator.clear();
@@ -163,6 +197,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let stt_task = Arc::clone(&stt_ingest);
                                     let cog_task = Arc::clone(&cog_ingest);
                                     let mem_task = Arc::clone(&mem_ingest);
+                                    let voice_task = Arc::clone(&voice_ingest);
+                                    let sink_task = Arc::clone(&sink_ingest);
+                                    let cancel_task = Arc::clone(&cancel_ingest);
 
                                     tokio::spawn(async move {
                                         info!("Transcribing speech buffer via SttEngine...");
@@ -183,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 {
                                                     Ok(response) => {
                                                         info!(
-                                                            "Cognitive response ready: '{}'",
+                                                            "Cognitive response ready: '{}'. Synthesizing speech...",
                                                             response
                                                         );
                                                         let _ = mem_task.add_turn(
@@ -191,9 +228,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             "assistant",
                                                             &response,
                                                         );
-                                                        let mut locked = fsm_task.lock().await;
-                                                        let _ =
-                                                            locked.dispatch(Event::ResponseReady);
+
+                                                        // Synthesize speech
+                                                        match voice_task
+                                                            .synthesize_speech(&response)
+                                                            .await
+                                                        {
+                                                            Ok(audio) => {
+                                                                // Transition to Speaking
+                                                                let mut locked =
+                                                                    fsm_task.lock().await;
+                                                                let _ = locked
+                                                                    .dispatch(Event::ResponseReady);
+
+                                                                // Setup cancellation token and launch playback
+                                                                let cancel_token =
+                                                                    CancellationToken::new();
+                                                                {
+                                                                    let mut cancel_guard =
+                                                                        cancel_task.lock().await;
+                                                                    *cancel_guard =
+                                                                        Some(cancel_token.clone());
+                                                                }
+
+                                                                let fsm_play =
+                                                                    Arc::clone(&fsm_task);
+                                                                tokio::spawn(async move {
+                                                                    match sink_task.play(audio, cancel_token).await {
+                                                                        Ok(PlaybackStatus::Completed) => {
+                                                                            info!("Playback completed normally. Emitting PlaybackComplete.");
+                                                                            let mut locked = fsm_play.lock().await;
+                                                                            let _ = locked.dispatch(Event::PlaybackComplete);
+                                                                        }
+                                                                        Ok(PlaybackStatus::Cancelled) => {
+                                                                            info!("Playback cancelled by barge-in.");
+                                                                        }
+                                                                        Err(err) => {
+                                                                            error!("Playback error: {}. Returning to Idle.", err);
+                                                                            let mut locked = fsm_play.lock().await;
+                                                                            let _ = locked.dispatch(Event::PlaybackComplete);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                            Err(e) => {
+                                                                error!(
+                                                                    "Voice synthesis failed: {}. Aborting speech.",
+                                                                    e
+                                                                );
+                                                                let mut locked =
+                                                                    fsm_task.lock().await;
+                                                                let _ =
+                                                                    locked.dispatch(Event::Timeout);
+                                                            }
+                                                        }
                                                     }
                                                     Err(e) => {
                                                         error!("Cognitive error: {}", e);
