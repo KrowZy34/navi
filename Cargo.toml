@@ -5,9 +5,15 @@ edition = "2024"
 
 [dependencies]
 cpal = "0.15"
+ndarray = "0.16"
+ort = "2.0.0-rc.13"
 ringbuf = "0.4"
 rubato = "0.15"
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+default = []
+cuda = ["ort/cuda"]
