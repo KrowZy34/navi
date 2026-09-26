@@ -1,7 +1,7 @@
 # Capability Specification: tool-registry
 
 ## 1. Overview
-The `tool-registry` capability manages registration, JSON schema generation, security classification, and execution dispatch for daemon tools. Tools are partitioned into `Safe` and `Privileged` tiers. Destructive, elevated, or system-impacting actions (`sudo`, `rm`, `kill`, `reboot`, `shutdown`) are gated behind an explicit verbal confirmation barrier (`State::Confirming`), preventing unauthorized execution. A mock tool registry enables deterministic unit testing under Strict TDD.
+The `tool-registry` capability manages registration, JSON schema generation, security classification, and execution dispatch for daemon tools. Tools are partitioned into `Safe` and `Privileged` tiers. It integrates concrete desktop automation tools for Niri Wayland window management and Kitty terminal command execution. Destructive, elevated, or system-impacting terminal actions (`sudo`, `rm`, `kill`, `reboot`, `shutdown`) are gated behind an explicit verbal confirmation barrier (`State::Confirming`), preventing unauthorized execution. A mock tool registry enables deterministic unit testing under Strict TDD.
 
 ## 2. Requirements
 
@@ -25,37 +25,48 @@ When a tool invocation is classified as `Safe`, the registry MUST execute the to
 ### REQ-TOOL-006: Mock Tool Registry for Strict TDD
 The module SHALL define a `ToolRegistry` trait and implement `MockToolRegistry` allowing simulated tool execution, schema inspection, and security barrier verification without running real operating system processes.
 
+### REQ-TOOL-007: Concrete Desktop Automation Tools
+The tool registry MUST register the following concrete desktop automation tools:
+- `execute_terminal_command`: Injects a command string into a disambiguated Kitty terminal.
+- `get_focused_window`: Queries Niri for current active window details.
+- `list_windows`: Queries Niri for all open windows across workspaces.
+- `switch_workspace`: Shifts active desktop workspace to a specified workspace ID.
+- `focus_window`: Shifts compositor focus to a specified window by ID.
+
+### REQ-TOOL-008: Terminal Command Security Gate
+When `execute_terminal_command` is called, the registry MUST analyze the command text:
+- Commands containing privileged operations (`sudo`, `rm`, `kill`, `pkill`, `reboot`, `shutdown`, `ssh`) MUST be classified as `ToolSecurity::Privileged` and gated via `Event::ConfirmationRequired`.
+- Non-privileged commands (e.g., `git status`, `cargo test`, `ls`) MUST be classified as `ToolSecurity::Safe` and executed immediately.
+
 ## 3. Scenarios
 
-### Scenario: Immediate Execution of Safe Tool (Happy Path)
-- **Given** a safe tool `get_system_stats` registered in `ToolRegistry`
-- **When** the cognitive engine dispatches a call to `get_system_stats`
-- **Then** the tool MUST execute immediately without entering `Confirming` state
-- **And** the execution output MUST be returned to the cognitive engine
+### Scenario: Immediate Execution of Safe Terminal Command (Happy Path)
+- **Given** `execute_terminal_command` is registered in `ToolRegistry`
+- **When** the cognitive engine invokes `execute_terminal_command` with `git status`
+- **Then** the command MUST be classified as `ToolSecurity::Safe`
+- **And** the command MUST be injected immediately into the target terminal without entering `Confirming`
 
-### Scenario: Privileged Tool Requires Confirmation (Happy Path)
-- **Given** a registered tool requesting command `sudo pacman -Syu`
-- **When** the cognitive engine attempts execution
-- **Then** the registry MUST classify the action as `ToolSecurity::Privileged`
-- **And** the registry MUST NOT execute the command immediately
-- **And** `Event::ConfirmationRequired` MUST be emitted with command and target details
+### Scenario: Privileged Terminal Command Requires Confirmation (Happy Path)
+- **Given** `execute_terminal_command` is registered in `ToolRegistry`
+- **When** the cognitive engine invokes `execute_terminal_command` with `sudo pacman -Syu`
+- **Then** the command MUST be classified as `ToolSecurity::Privileged`
+- **And** the registry MUST NOT inject the command immediately
+- **And** `Event::ConfirmationRequired` MUST be emitted specifying command and target
 - **And** `DaemonFsm` MUST transition to `Confirming`
 
-### Scenario: Privileged Tool Executed on User Confirmation (Happy Path)
-- **Given** a pending privileged command in `Confirming` state
+### Scenario: Privileged Command Injected on User Confirmation (Happy Path)
+- **Given** a pending privileged command `sudo reboot` in `Confirming` state
 - **When** `Event::Confirmed` is received
-- **Then** the tool MUST execute
-- **And** the command output MUST be returned to the cognitive loop
+- **Then** the command MUST be injected into the target terminal
+- **And** the execution result MUST be returned to the cognitive loop
 
-### Scenario: Privileged Tool Aborted on User Rejection (Happy Path)
-- **Given** a pending privileged command in `Confirming` state
+### Scenario: Privileged Command Aborted on User Rejection (Happy Path)
+- **Given** a pending privileged command `rm -rf /tmp/build` in `Confirming` state
 - **When** `Event::Rejected` is received
-- **Then** the command MUST NOT execute
-- **And** an execution cancellation message MUST be returned to the cognitive loop
+- **Then** the command MUST NOT be injected into the terminal
 - **And** `DaemonFsm` MUST transition to `Idle`
 
-### Scenario: Unregistered Tool Rejection (Error Path)
-- **Given** a tool call requesting an unregistered tool `non_existent_tool`
-- **When** execution is requested
-- **Then** the registry MUST return `ToolError::ToolNotFound`
-- **And** no system command SHALL be executed
+### Scenario: Desktop Window Query Tool Execution (Happy Path)
+- **Given** `list_windows` is registered in `ToolRegistry`
+- **When** `list_windows` is invoked
+- **Then** the tool MUST return a JSON list of open windows from Niri IPC

@@ -3,6 +3,9 @@ use teto_assistant::audio::buffer::AudioRingBuffer;
 use teto_assistant::audio::source::{AudioSource, CpalAudioSource};
 use teto_assistant::cognitive::MockLlmClient;
 use teto_assistant::cognitive::engine::CognitiveEngine;
+use teto_assistant::desktop::disambiguate::TerminalDisambiguator;
+use teto_assistant::desktop::kitty::CliKittyClient;
+use teto_assistant::desktop::niri::CliNiriClient;
 use teto_assistant::detector::accumulator::SpeechAccumulator;
 use teto_assistant::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
 use teto_assistant::detector::vad::{MockVadDetector, VAD_CHUNK_SIZE};
@@ -49,15 +52,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
+    // Initialize Desktop Automation & Terminal Disambiguator
+    let niri_client = Arc::new(CliNiriClient::new());
+    let kitty_client = Arc::new(CliKittyClient::new());
+    let disambiguator = Arc::new(TerminalDisambiguator::new(
+        Arc::clone(&niri_client),
+        Arc::clone(&kitty_client),
+    ));
+    info!("Desktop automation & TerminalDisambiguator initialized");
+
     // Cognitive Subsystem components
     let memory_store = Arc::new(
         SqliteMemoryStore::new("memory.db")
             .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
     );
     let stt_engine = Arc::new(MockSttEngine::with_default_text("Hola Teto"));
-    let tool_registry = Arc::new(MockToolRegistry::new());
+    let mut tool_registry = MockToolRegistry::new();
+
+    // Register live disambiguator command execution into tool registry
+    let dis_clone = Arc::clone(&disambiguator);
+    tool_registry.register_tool(
+        teto_assistant::tools::desktop::execute_terminal_command_schema(),
+        teto_assistant::tools::traits::ToolSecurity::Safe,
+        move |args| {
+            let dis = Arc::clone(&dis_clone);
+            let args_str = args.to_string();
+            Box::pin(async move {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&args_str).map_err(|e| format!("Invalid JSON: {}", e))?;
+                let cmd = parsed["command"]
+                    .as_str()
+                    .ok_or_else(|| "Missing command".to_string())?;
+                let ctx = parsed["context"].as_str();
+                dis.execute_command(cmd, ctx)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        },
+    );
+
+    let tool_registry = Arc::new(tool_registry);
     let llm_client = MockLlmClient::with_default_response(
-        "¡Hola! Soy Kasane Teto, ¿en qué te puedo ayudar hoy?",
+        "¡Hola! Soy Kasane Teto, tu asistente de escritorio para Niri y Kitty.",
     );
     let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
 
@@ -169,7 +205,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     "STT detected silence or non-speech. Returning to Idle."
                                                 );
                                                 let mut locked = fsm_task.lock().await;
-                                                // From Thinking, rejected/timeout transitions to Idle
                                                 let _ = locked.dispatch(Event::Timeout);
                                             }
                                             Err(e) => {
