@@ -1,0 +1,12 @@
+{
+  "id": "org.teto.assistant.widget",
+  "name": "Kasane Teto Assistant Status Widget",
+  "version": "0.1.0",
+  "description": "Desktop status widget for Kasane Teto Voice Assistant Daemon (KTV-Daemon)",
+  "author": "Edward & Kasane Teto Project",
+  "entry": "TetoWidget.qml",
+  "type": "dankbar-widget",
+  "permissions": [
+    "local-socket"
+  ]
+}

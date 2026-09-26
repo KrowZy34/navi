@@ -1,0 +1,19 @@
+[Unit]
+Description=Kasane Teto Voice Assistant Daemon (KTV-Daemon)
+Documentation=https://github.com/edward/teto-assistant
+PartOf=graphical-session.target
+After=graphical-session.target sound.target pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/teto-assistant
+Restart=on-failure
+RestartSec=3s
+Environment="RUST_LOG=info"
+Environment="XDG_RUNTIME_DIR=%t"
+Environment="PIPEWIRE_LATENCY=256/48000"
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

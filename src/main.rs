@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use teto_assistant::audio::buffer::AudioRingBuffer;
 use teto_assistant::audio::source::{AudioSource, CpalAudioSource};
 use teto_assistant::cognitive::MockLlmClient;
@@ -12,6 +13,7 @@ use teto_assistant::detector::vad::{MockVadDetector, VAD_CHUNK_SIZE};
 use teto_assistant::detector::wakeword::MockWakeWordDetector;
 use teto_assistant::fsm::engine::DaemonFsm;
 use teto_assistant::fsm::state::{Event, State};
+use teto_assistant::ipc::{IpcCommand, UnixIpcServer};
 use teto_assistant::memory::sqlite::SqliteMemoryStore;
 use teto_assistant::memory::traits::MemoryStore;
 use teto_assistant::playback::{AudioSink, MockAudioSink, PlaybackStatus};
@@ -19,9 +21,30 @@ use teto_assistant::stt::MockSttEngine;
 use teto_assistant::stt::traits::{SttEngine, SttResult};
 use teto_assistant::synthesis::{MockTtsEngine, MockVoiceConverter, VoiceSynthesisEngine};
 use teto_assistant::tools::registry::MockToolRegistry;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+fn state_to_u8(state: State) -> u8 {
+    match state {
+        State::Idle => 0,
+        State::Listening => 1,
+        State::Thinking => 2,
+        State::Speaking => 3,
+        State::Confirming => 4,
+    }
+}
+
+fn u8_to_state(val: u8) -> State {
+    match val {
+        0 => State::Idle,
+        1 => State::Listening,
+        2 => State::Thinking,
+        3 => State::Speaking,
+        4 => State::Confirming,
+        _ => State::Idle,
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,12 +54,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize deterministic state machine
     let (fsm, mut state_rx) = DaemonFsm::new(32);
     let initial_state = fsm.state();
+    let current_state_atomic = Arc::new(AtomicU8::new(state_to_u8(initial_state)));
+    let ipc_state_rx = fsm.subscribe();
     let fsm = Arc::new(Mutex::new(fsm));
     info!("FSM initialized in state: {:?}", initial_state);
 
-    // Spawn state change observer
+    // Spawn state change observer and atomic state cache updater
+    let atomic_clone = Arc::clone(&current_state_atomic);
     tokio::spawn(async move {
         while let Ok(state) = state_rx.recv().await {
+            atomic_clone.store(state_to_u8(state), Ordering::SeqCst);
             info!("State transition broadcast: {:?}", state);
         }
     });
@@ -107,6 +134,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audio_sink = Arc::new(MockAudioSink::new());
     let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
+    // Phase 6: Unix Domain Socket IPC Server & Inbound Command Handler
+    let ipc_server = Arc::new(UnixIpcServer::with_default_path());
+    let (ipc_cmd_tx, mut ipc_cmd_rx) = mpsc::channel::<IpcCommand>(32);
+
+    let fsm_cmd = Arc::clone(&fsm);
+    let cancel_cmd = Arc::clone(&current_playback_cancel);
+    tokio::spawn(async move {
+        while let Some(cmd) = ipc_cmd_rx.recv().await {
+            match cmd {
+                IpcCommand::TriggerWake => {
+                    info!("IPC command 'trigger_wake' received");
+                    let mut cancel_guard = cancel_cmd.lock().await;
+                    if let Some(token) = cancel_guard.take() {
+                        token.cancel();
+                    }
+                    let mut locked = fsm_cmd.lock().await;
+                    let _ = locked.dispatch(Event::WakeWordDetected);
+                }
+                IpcCommand::Cancel => {
+                    info!("IPC command 'cancel' received");
+                    let mut cancel_guard = cancel_cmd.lock().await;
+                    if let Some(token) = cancel_guard.take() {
+                        token.cancel();
+                    }
+                    let mut locked = fsm_cmd.lock().await;
+                    match locked.state() {
+                        State::Speaking => {
+                            let _ = locked.dispatch(Event::PlaybackComplete);
+                        }
+                        State::Confirming => {
+                            let _ = locked.dispatch(Event::Rejected);
+                        }
+                        _ => {
+                            let _ = locked.dispatch(Event::Timeout);
+                        }
+                    }
+                }
+                IpcCommand::Confirm => {
+                    info!("IPC command 'confirm' received");
+                    let mut locked = fsm_cmd.lock().await;
+                    let _ = locked.dispatch(Event::Confirmed);
+                }
+                IpcCommand::GetState => {}
+            }
+        }
+    });
+
+    let atomic_for_ipc = Arc::clone(&current_state_atomic);
+    let current_state_fn = Arc::new(move || u8_to_state(atomic_for_ipc.load(Ordering::SeqCst)));
+    if let Err(e) = ipc_server
+        .start(ipc_cmd_tx, current_state_fn, ipc_state_rx)
+        .await
+    {
+        warn!("Could not start IPC server (desktop widget offline): {}", e);
+    }
+
     // Ingestion worker consuming resampled audio from ring buffer
     let fsm_ingest = Arc::clone(&fsm);
     let stt_ingest = Arc::clone(&stt_engine);
@@ -157,12 +240,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Barge-in wake word detected while Speaking (confidence: {:.2}). Halting playback.",
                                 confidence
                             );
-                            // 1. Cancel playback stream immediately
                             let mut cancel_guard = cancel_ingest.lock().await;
                             if let Some(token) = cancel_guard.take() {
                                 token.cancel();
                             }
-                            // 2. Dispatch WakeWordDetected -> transitions FSM from Speaking to Listening
                             let mut locked = fsm_ingest.lock().await;
                             let _ = locked.dispatch(Event::WakeWordDetected);
                             accumulator.clear();
@@ -171,7 +252,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     State::Listening => {
-                        // Accumulate samples for 512-sample VAD chunk evaluation
                         vad_chunk_buffer.extend_from_slice(&sample_batch[..read]);
                         accumulator.push_samples(&sample_batch[..read]);
 
@@ -192,7 +272,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mut locked = fsm_ingest.lock().await;
                                     let _ = locked.dispatch(Event::SpeechEnd);
 
-                                    // Spawn cognitive task for Thinking state
                                     let fsm_task = Arc::clone(&fsm_ingest);
                                     let stt_task = Arc::clone(&stt_ingest);
                                     let cog_task = Arc::clone(&cog_ingest);
@@ -229,19 +308,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             &response,
                                                         );
 
-                                                        // Synthesize speech
                                                         match voice_task
                                                             .synthesize_speech(&response)
                                                             .await
                                                         {
                                                             Ok(audio) => {
-                                                                // Transition to Speaking
                                                                 let mut locked =
                                                                     fsm_task.lock().await;
                                                                 let _ = locked
                                                                     .dispatch(Event::ResponseReady);
 
-                                                                // Setup cancellation token and launch playback
                                                                 let cancel_token =
                                                                     CancellationToken::new();
                                                                 {
@@ -312,9 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    _ => {
-                        // Other states: discard or idle
-                    }
+                    _ => {}
                 }
             }
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -327,6 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let _ = ipc_server.stop().await;
     let _ = source.stop();
     ingestion_worker.abort();
     info!("KTV-Daemon shut down cleanly.");

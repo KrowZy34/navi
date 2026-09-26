@@ -3,6 +3,7 @@ pub mod cognitive;
 pub mod desktop;
 pub mod detector;
 pub mod fsm;
+pub mod ipc;
 pub mod memory;
 pub mod playback;
 pub mod stt;
