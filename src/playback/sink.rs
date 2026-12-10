@@ -1,6 +1,7 @@
 use crate::playback::{AudioSink, PlaybackError, PlaybackStatus};
 use crate::synthesis::traits::AudioBuffer;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rubato::{FftFixedInOut, Resampler as RubatoResampler};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +26,63 @@ impl CpalAudioSink {
             device_name: Some(name.into()),
         }
     }
+}
+
+/// Resamples mono `f32` audio from `src_rate` to `dst_rate` using FFT resampling (`rubato`)
+/// with linear interpolation fallback for very short clips.
+pub fn resample_audio(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src_rate == dst_rate || samples.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return samples.to_vec();
+    }
+
+    let chunk_size = ((src_rate as usize) / 50).max(256);
+    if samples.len() >= chunk_size
+        && let Ok(mut fft) =
+            FftFixedInOut::<f32>::new(src_rate as usize, dst_rate as usize, chunk_size, 1)
+    {
+        let needed = fft.input_frames_next();
+        let expected_len =
+            ((samples.len() as f64) * (dst_rate as f64) / (src_rate as f64)).round() as usize;
+        let mut out = Vec::with_capacity(expected_len + needed);
+        let mut pos = 0;
+
+        while pos < samples.len() {
+            let end = (pos + needed).min(samples.len());
+            let mut block = Vec::with_capacity(needed);
+            block.extend_from_slice(&samples[pos..end]);
+            if block.len() < needed {
+                block.resize(needed, 0.0);
+            }
+            match fft.process(&[&block], None) {
+                Ok(mut res) => {
+                    if let Some(ch0) = res.pop() {
+                        out.extend(ch0);
+                    }
+                }
+                Err(_) => return resample_linear(samples, src_rate, dst_rate),
+            }
+            pos += needed;
+        }
+        out.truncate(expected_len);
+        return out;
+    }
+
+    resample_linear(samples, src_rate, dst_rate)
+}
+
+fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let dst_len = (samples.len() as f64 / ratio).round() as usize;
+    let mut out = Vec::with_capacity(dst_len);
+    for i in 0..dst_len {
+        let src_idx = i as f64 * ratio;
+        let idx0 = src_idx.floor() as usize;
+        let frac = (src_idx - idx0 as f64) as f32;
+        let s0 = samples[idx0.min(samples.len() - 1)];
+        let s1 = samples[(idx0 + 1).min(samples.len() - 1)];
+        out.push(s0 + frac * (s1 - s0));
+    }
+    out
 }
 
 impl AudioSink for CpalAudioSink {
@@ -56,13 +114,20 @@ impl AudioSink for CpalAudioSink {
             .map_err(|e| PlaybackError::DeviceUnavailable(e.to_string()))?;
 
         let channels = default_config.channels() as usize;
+        let target_rate = default_config.sample_rate().0;
         let stream_config: cpal::StreamConfig = default_config.into();
+
+        let playback_samples = if audio.sample_rate != 0 && audio.sample_rate != target_rate {
+            resample_audio(&audio.samples, audio.sample_rate, target_rate)
+        } else {
+            audio.samples
+        };
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cancel_thread = cancel.clone();
 
         std::thread::spawn(move || {
-            let samples = Arc::new(audio.samples);
+            let samples = Arc::new(playback_samples);
             let sample_idx = Arc::new(AtomicUsize::new(0));
             let finished = Arc::new(AtomicBool::new(false));
 
@@ -116,6 +181,17 @@ impl AudioSink for CpalAudioSink {
                     || sample_idx.load(Ordering::SeqCst) >= total_samples
                 {
                     break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+
+            // Graceful hardware DAC buffer drain (~40ms) so final syllables are not clipped,
+            // while remaining immediately cancellable on barge-in.
+            for _ in 0..20 {
+                if cancel_thread.is_cancelled() {
+                    drop(stream);
+                    let _ = tx.send(Ok(PlaybackStatus::Cancelled));
+                    return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }

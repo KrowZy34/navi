@@ -6,6 +6,7 @@ pub struct PiperTtsEngine {
     pub model_path: String,
     pub piper_bin: String,
     pub sample_rate: u32,
+    pub length_scale: f32,
 }
 
 impl PiperTtsEngine {
@@ -14,11 +15,19 @@ impl PiperTtsEngine {
             model_path: model_path.into(),
             piper_bin: "piper".to_string(),
             sample_rate: 22050,
+            length_scale: 0.95,
         }
     }
 
     pub fn with_bin(mut self, piper_bin: impl Into<String>) -> Self {
         self.piper_bin = piper_bin.into();
+        self
+    }
+
+    pub fn with_length_scale(mut self, length_scale: f32) -> Self {
+        if length_scale.is_finite() && length_scale > 0.0 {
+            self.length_scale = length_scale;
+        }
         self
     }
 }
@@ -30,8 +39,16 @@ impl TtsEngine for PiperTtsEngine {
             return Err(SynthesisError::EmptyText);
         }
 
+        let length_scale_str = format!("{:.2}", self.length_scale);
         let mut child = tokio::process::Command::new(&self.piper_bin)
-            .args(["--model", &self.model_path, "--output-raw"])
+            .args([
+                "--model",
+                &self.model_path,
+                "--length-scale",
+                &length_scale_str,
+                "--output-raw",
+            ])
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

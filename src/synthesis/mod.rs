@@ -5,7 +5,7 @@ pub mod traits;
 
 pub use error::SynthesisError;
 pub use piper::{MockTtsEngine, PiperTtsEngine};
-pub use rvc::{MockVoiceConverter, RvcConverter};
+pub use rvc::{MockVoiceConverter, NoopVoiceConverter, RvcConverter};
 pub use traits::{AudioBuffer, TtsEngine, VoiceConverter, VoiceSynthesisEngine};
 
 #[cfg(test)]

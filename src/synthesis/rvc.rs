@@ -3,6 +3,22 @@ use crate::synthesis::traits::{AudioBuffer, VoiceConverter};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Pass-through zero-VRAM voice converter returning base Piper TTS audio unmodified.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopVoiceConverter;
+
+impl NoopVoiceConverter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl VoiceConverter for NoopVoiceConverter {
+    async fn convert(&self, input: &AudioBuffer) -> Result<AudioBuffer, SynthesisError> {
+        Ok(input.clone())
+    }
+}
+
 pub struct RvcConverter {
     pub endpoint: String,
     pub timeout: Duration,
