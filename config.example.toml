@@ -1,0 +1,85 @@
+# Navi Voice Companion — Configuration Template
+# Copy to ~/.config/navi/config.toml and adjust paths or models as needed.
+
+[daemon]
+# Default socket resolves to $XDG_RUNTIME_DIR/navi.sock when unset.
+# socket_path = "/run/user/1000/navi.sock"
+log_level = "info"
+
+[audio]
+# Leave unset to use the default PipeWire capture and playback devices.
+# input_device = "echo-cancel-source"
+# output_device = ""
+sample_rate_hz = 16000
+ring_buffer_secs = 2
+
+[wakeword]
+enabled = true
+phrase = "Oye Navi"
+threshold = 0.60
+melspectrogram_model = "~/.local/share/navi/models/wakeword/melspectrogram.onnx"
+embedding_model = "~/.local/share/navi/models/wakeword/embedding_model.onnx"
+classifier_model = "~/.local/share/navi/models/wakeword/hey_mycroft_v0.1.onnx"
+
+[vad]
+model_path = "~/.local/share/navi/models/silero_vad.onnx"
+speech_threshold = 0.50
+silence_timeout_ms = 750
+max_listening_secs = 20
+
+[live_mode]
+idle_timeout_secs = 45
+barge_in_enabled = true
+
+[stt]
+backend = "whisper_cli" # "whisper_cli" | "whisper_http"
+binary_path = "~/.local/bin/whisper-cli"
+model_path = "~/.local/share/navi/models/ggml-small-q5_1.bin"
+language = "es"
+threads = 8
+initial_prompt = "Navi, Niri, Kitty, Neovim, Nobara, Obsidian."
+# http_endpoint = "http://127.0.0.1:8089/inference"
+
+[llm]
+provider = "ollama" # "ollama" | "openai_compatible"
+base_url = "http://127.0.0.1:11434"
+model = "qwen2.5:3b"
+vision_model = "qwen3-vl:2b"
+num_ctx = 4096
+temperature = 0.3
+# Predictive pre-warming: preload into VRAM on Idle -> Listening, auto-unload when idle.
+prewarm_on_listening = true
+keep_alive_idle = "45s"
+keep_alive_live = "2m"
+unload_on_live_exit = true
+
+# Optional Phase 4 hybrid cloud escalation (keep API keys in env vars, never in git).
+# [llm.cloud_fallback]
+# enabled = false
+# base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+# model = "gemini-2.5-flash"
+# api_key_env = "NAVI_CLOUD_API_KEY"
+
+[tts]
+piper_bin = "~/.local/bin/piper"
+model_path = "~/.local/share/navi/models/es_MX-claude-high.onnx"
+length_scale = 0.95
+sentence_streaming = true
+# Optional Phase 4 voice conversion hook (disabled by default for 0 MB VRAM).
+# rvc_endpoint = "http://127.0.0.1:5050/convert"
+
+[desktop]
+niri_enabled = true
+kitty_socket_prefix = "/tmp/kitty-"
+neovim_enabled = true
+
+[policy]
+confirmation_ttl_secs = 20
+# Safe read-only commands permitted without a Level 2 confirmation prompt.
+safe_terminal_prefixes = ["git status", "git diff", "git log", "ls", "pwd", "cargo test", "cargo check"]
+
+[memory]
+sqlite_path = "~/.local/share/navi/memory.db"
+vault_path = "~/NaviVault"
+max_recent_turns = 10
+fts_result_limit = 5

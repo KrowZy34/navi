@@ -1,4 +1,26 @@
+# Rust build artifacts
 /target
+
+# Local agent / editor metadata
 .atl/
+.DS_Store
+
+# Runtime state, sockets, and databases
 *.db
+*.db-shm
+*.db-wal
 *.sock
+
+# Local user configuration and secrets
+config.toml
+.env
+.env.*
+
+# Large binary models and audio captures
+*.onnx
+*.bin
+*.gguf
+*.pth
+*.wav
+*.mp3
+*.ogg
