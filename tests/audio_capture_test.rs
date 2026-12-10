@@ -1,8 +1,8 @@
-use ringbuf::traits::{Consumer, Observer};
 use navi::audio::buffer::AudioRingBuffer;
 use navi::audio::error::AudioCaptureError;
 use navi::audio::resampler::Resampler;
 use navi::audio::source::{AudioSource, MockAudioSource};
+use ringbuf::traits::{Consumer, Observer};
 
 #[test]
 fn test_48k_stereo_downmix_and_resample() {

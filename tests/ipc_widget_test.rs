@@ -1,8 +1,8 @@
-use std::sync::Arc;
-use std::time::Duration;
 use navi::fsm::engine::DaemonFsm;
 use navi::fsm::state::{Event, State};
 use navi::ipc::{IpcCommand, IpcEvent, IpcResponse, IpcServer, UnixIpcServer};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast, mpsc};

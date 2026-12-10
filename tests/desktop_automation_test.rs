@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::MockKittyClient;
 use navi::desktop::models::NiriWindow;
@@ -8,6 +7,7 @@ use navi::fsm::state::{Event, State};
 use navi::tools::desktop::DesktopToolHandler;
 use navi::tools::registry::MockToolRegistry;
 use navi::tools::traits::{ToolRegistry, ToolSecurity};
+use std::sync::Arc;
 
 #[allow(clippy::type_complexity)]
 fn create_test_desktop() -> (

@@ -139,10 +139,7 @@ mod tests {
         let disambiguator = TerminalDisambiguator::new(niri, kitty.clone());
 
         // Context matches window 20
-        let target = disambiguator
-            .resolve_target(Some("navi"))
-            .await
-            .unwrap();
+        let target = disambiguator.resolve_target(Some("navi")).await.unwrap();
         assert_eq!(target, 20);
     }
 

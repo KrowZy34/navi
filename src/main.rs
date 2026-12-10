@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use navi::audio::buffer::AudioRingBuffer;
 use navi::audio::source::{AudioSource, CpalAudioSource};
 use navi::cognitive::OllamaLlmClient;
@@ -21,6 +19,8 @@ use navi::stt::WhisperHttpSttEngine;
 use navi::stt::traits::{SttEngine, SttResult};
 use navi::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
 use navi::tools::registry::MockToolRegistry;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};

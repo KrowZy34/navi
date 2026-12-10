@@ -1,11 +1,9 @@
-use std::sync::Arc;
-use std::time::Instant;
 use navi::fsm::engine::DaemonFsm;
 use navi::fsm::state::{Event, State};
 use navi::playback::{AudioSink, MockAudioSink, PlaybackStatus};
-use navi::synthesis::{
-    MockTtsEngine, MockVoiceConverter, SynthesisError, VoiceSynthesisEngine,
-};
+use navi::synthesis::{MockTtsEngine, MockVoiceConverter, SynthesisError, VoiceSynthesisEngine};
+use std::sync::Arc;
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
