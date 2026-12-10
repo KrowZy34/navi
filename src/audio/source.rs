@@ -2,6 +2,15 @@ use crate::audio::error::AudioCaptureError;
 use crate::audio::resampler::Resampler;
 use ringbuf::HeapProd;
 use ringbuf::traits::Producer;
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// Stream parameters reported by a raw audio capture source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioStreamInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
 
 /// Represents an audio frame with raw or processed samples.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +104,86 @@ impl CpalAudioSource {
             stream: None,
             is_running: false,
         }
+    }
+
+    /// Starts lock-free, allocation-free raw audio capture into `tx`, signaling `notify`
+    /// whenever new interleaved PCM samples are pushed.
+    ///
+    /// Resampling and downmixing MUST happen on a consumer worker outside the real-time
+    /// CPAL callback thread to avoid PipeWire xruns.
+    pub fn start_raw(
+        &mut self,
+        mut tx: HeapProd<f32>,
+        notify: Arc<Notify>,
+    ) -> Result<AudioStreamInfo, AudioCaptureError> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let host = cpal::default_host();
+        let device = if let Some(ref name) = self.device {
+            host.input_devices()
+                .map_err(|e| AudioCaptureError::DeviceUnavailable(e.to_string()))?
+                .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+                .ok_or_else(|| {
+                    AudioCaptureError::DeviceUnavailable(format!("Device '{}' not found", name))
+                })?
+        } else {
+            host.default_input_device().ok_or_else(|| {
+                AudioCaptureError::DeviceUnavailable("No default input device found".to_string())
+            })?
+        };
+
+        let default_config = device
+            .default_input_config()
+            .map_err(|e| AudioCaptureError::UnsupportedFormat(e.to_string()))?;
+
+        let sample_rate = default_config.sample_rate().0;
+        let channels = default_config.channels();
+
+        if channels == 0 || sample_rate == 0 {
+            return Err(AudioCaptureError::UnsupportedFormat(format!(
+                "Invalid channels ({}) or sample rate ({})",
+                channels, sample_rate
+            )));
+        }
+
+        let err_fn = |err| {
+            tracing::error!("CPAL audio input stream error: {}", err);
+        };
+
+        let stream_config: cpal::StreamConfig = default_config.into();
+
+        // Real-time callback: wait-free ring buffer push + atomic Notify wakeup, ZERO heap allocations.
+        let stream = device
+            .build_input_stream(
+                &stream_config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let _ = tx.push_slice(data);
+                    notify.notify_one();
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| AudioCaptureError::UnsupportedFormat(e.to_string()))?;
+
+        stream
+            .play()
+            .map_err(|e| AudioCaptureError::DeviceUnavailable(e.to_string()))?;
+
+        self.stream = Some(stream);
+        self.is_running = true;
+        Ok(AudioStreamInfo {
+            sample_rate,
+            channels,
+        })
+    }
+}
+
+/// Recommended 10 ms input chunk size for `Resampler::new`.
+pub fn recommended_chunk_size(sample_rate: u32) -> usize {
+    match sample_rate {
+        48_000 => 480,
+        44_100 => 441,
+        _ => (sample_rate / 100).max(1) as usize,
     }
 }
 
