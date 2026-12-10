@@ -1,0 +1,9 @@
+# Change Records
+
+Every milestone and pull request in **Navi** is documented in its own Markdown record detailing intent, modified files, verification commands, and architectural trade-offs.
+
+| ID | Change | Issue / PR | Status | Date |
+| :--- | :--- | :--- | :--- | :--- |
+| [0000](0000-phase-0-navi-v2-baseline.md) | Phase 0: Rename to Navi, v2 Architecture, ADRs, and CI Baseline | Phase 0 (`c9cc950`) | Merged | 2026-12-09 |
+| [0001](0001-config-toml-loader.md) | Typed `config.toml` Loader and Runtime Wiring | `#1` / PR `#12` (`980e761`) | Merged | 2026-12-09 |
+| [0002](0002-real-onnx-detectors-and-rt-audio.md) | Allocation-Free CPAL Capture and Real ONNX Silero VAD v5 / openWakeWord | `#2` / PR `#13` (`ce4ec80`) | Merged | 2026-12-09 |

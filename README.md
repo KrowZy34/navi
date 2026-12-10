@@ -58,6 +58,7 @@ Built and benchmarked for constrained laptop GPUs (**4 GB VRAM ceiling**):
 
 - [Architecture Specification (v2)](docs/architecture_spec.md) — Full subsystem breakdown, Mermaid topology, and phased roadmap.
 - [Architecture Decision Records (ADRs)](docs/adr/README.md) — Recorded rationale and trade-offs behind core technical choices.
+- [Change Records](docs/changes/README.md) — Per-change Markdown logs detailing intent, diffs, and verification results.
 - [Testing Capabilities](docs/testing_capabilities.md) — Test layers and verification commands.
 
 ## License
