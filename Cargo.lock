@@ -965,6 +965,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "navi"
+version = "0.2.0"
+dependencies = [
+ "cpal",
+ "ndarray 0.16.1",
+ "ort",
+ "reqwest",
+ "ringbuf",
+ "rubato",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ndarray"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1802,26 +1822,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "teto-assistant"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "ndarray 0.16.1",
- "ort",
- "reqwest",
- "ringbuf",
- "rubato",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
