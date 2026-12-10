@@ -150,8 +150,9 @@ fn spawn_unload(llm: Arc<OllamaLlmClient>, enabled: bool) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config, config_source) = NaviConfig::load_or_default()?;
 
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.daemon.log_level));
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(format!("{},ort=warn", config.daemon.log_level))
+    });
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     info!("Starting Navi Voice Companion Daemon...");

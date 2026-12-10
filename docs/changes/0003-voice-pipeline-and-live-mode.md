@@ -1,7 +1,7 @@
 # Change 0003: Async Whisper STT, Ollama Pre-Warming, Sentence-Streaming Piper, and Live Mode
 
 - **Date:** 2026-12-09
-- **Issue:** Closes `#3` (Phase 1 — Core Local Voice Pipeline & Live Mode)
+- **Issue / PR:** Closes `#3` · PR `#14` (`f1b89b7`)
 
 ## Summary
 Completed Navi's end-to-end local voice pipeline with zero idle VRAM: replaced blocking STT with async `whisper-cli` and `whisper-server` HTTP backends, migrated the LLM client to native Ollama `/api/chat` with predictive pre-warming and instant VRAM eviction, wired sentence-by-sentence Piper TTS streaming with zero-VRAM `NoopVoiceConverter` and `rubato` playback resampling, fixed duplicate user-turn persistence, added per-turn `CancellationToken` propagation, and implemented continuous Live conversation mode.
