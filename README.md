@@ -4,6 +4,8 @@
 
 It is designed to stay at **0 MB GPU VRAM while idle**, warm a local LLM predictively the moment you start speaking, safely control your desktop (Niri, Kitty, Neovim) behind fail-closed interactive confirmations, and grow a persistent memory and evolving personality inside its own **Obsidian vault** (`~/NaviVault`).
 
+> **Status:** Active development — Phase 1 (local voice core & Live mode) complete. Track progress in [GitHub Milestones](https://github.com/KrowZy34/navi/milestones), [Architecture Specification](docs/architecture_spec.md), and [Change Records](docs/changes/README.md).
+
 ## Key Capabilities & Design Goals
 
 | Area | Design |
@@ -14,16 +16,6 @@ It is designed to stay at **0 MB GPU VRAM while idle**, warm a local LLM predict
 | **Desktop control** | Niri 26.04 IPC (workspaces by name, index, or window content), Kitty remote (`ls`, `get-text`, `send-text` matched by PID), and Neovim RPC. |
 | **Fail-closed security** | 3-tier `PolicyEngine` with `State::Confirming`, voice + interactive DMS confirmation popover, safe TTL timeouts, and SQLite audit logging. |
 | **Companion memory** | Dedicated human-readable Obsidian vault (`~/NaviVault`) indexed locally with SQLite FTS5 for zero-VRAM recall and an evolving personality profile. |
-
-## Current Project Status
-
-Navi is actively transitioning from its v1 prototype to the v2 architecture:
-
-- [x] **Phase 0 — Baseline & Nobara 44 Environment:** Clean `navi` crate/assets, v2 architecture specification, verified local runtimes (`whisper.cpp`, `piper`, `ollama`, ONNX models), and CI baseline.
-- [ ] **Phase 1 — Real Voice Core & Live Mode:** External `config.toml`, real ONNX wake word & Silero VAD outside the CPAL RT callback, async STT, Ollama `/api/chat` pre-warming + sentence streaming, and Live mode.
-- [ ] **Phase 2 — Niri 26.04, Kitty/Neovim & PolicyEngine:** Live tool registry, PID-matched Kitty `ls`/`get-text`/`send-text`, Neovim RPC, 3-tier confirmation gate, and interactive DMS confirmation popover.
-- [ ] **Phase 3 — Obsidian `NaviVault` & Evolving Personality:** Vault bootstrap (`00_Identity/`, `01_Memory/`, `02_Daily/`, `03_Notes/`), SQLite FTS5 indexer, dynamic `PromptProvider`, and end-of-session consolidation.
-- [ ] **Phase 4 — Pluggable Extensions:** On-demand window vision (`screenshot-window` -> `qwen3-vl:2b`), `AT-SPI2` inspection, audio fingerprinting (`songrec`), hybrid cloud LLM escalation, and optional RVC voice conversion.
 
 ## Target Environment
 
