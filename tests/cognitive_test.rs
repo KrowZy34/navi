@@ -18,7 +18,7 @@ async fn test_e2e_voice_query_and_reply() {
 
     let stt = MockSttEngine::with_default_text("Hola Navi");
     let speech_audio = vec![0.5f32; 16000];
-    let stt_res = stt.transcribe(&speech_audio).unwrap();
+    let stt_res = stt.transcribe(&speech_audio).await.unwrap();
 
     let transcript = match stt_res {
         SttResult::Text(t) => t,
@@ -138,7 +138,7 @@ async fn test_e2e_stt_silence_aborts_without_cognitive_query() {
 
     let stt = MockSttEngine::with_default_text("Hola");
     let silence_audio = vec![0.001f32; 16000]; // Low amplitude silence
-    let res = stt.transcribe(&silence_audio).unwrap();
+    let res = stt.transcribe(&silence_audio).await.unwrap();
     assert_eq!(res, SttResult::NoSpeech);
 
     // Silence aborts cognitive pipeline and returns FSM to Idle via error/reset

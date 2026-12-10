@@ -4,4 +4,4 @@ pub mod whisper;
 
 pub use error::SttError;
 pub use traits::{SttEngine, SttResult};
-pub use whisper::{MockSttEngine, WhisperHttpSttEngine};
+pub use whisper::{MockSttEngine, WhisperCliSttEngine, WhisperHttpSttEngine};

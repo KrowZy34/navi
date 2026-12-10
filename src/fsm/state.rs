@@ -21,6 +21,7 @@ pub enum Event {
     Rejected,
     Timeout,
     PlaybackComplete,
+    ContinueListening,
 }
 
 impl State {
@@ -48,6 +49,7 @@ impl State {
 
             // Speaking state transitions
             (State::Speaking, Event::PlaybackComplete) => Ok(State::Idle),
+            (State::Speaking, Event::ContinueListening) => Ok(State::Listening), // Continuous Live mode
             (State::Speaking, Event::WakeWordDetected) => Ok(State::Listening), // Barge-in interruption
 
             // Any disallowed state transition
@@ -97,6 +99,14 @@ mod tests {
     fn test_barge_in_interruption_during_speaking() {
         assert_eq!(
             State::Speaking.next(&Event::WakeWordDetected),
+            Ok(State::Listening)
+        );
+    }
+
+    #[test]
+    fn test_live_mode_continue_listening_transition() {
+        assert_eq!(
+            State::Speaking.next(&Event::ContinueListening),
             Ok(State::Listening)
         );
     }
