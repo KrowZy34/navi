@@ -1,142 +1,143 @@
-# Architecture & System Specification: Kasane Teto Voice Assistant Daemon (KTV-Daemon)
+# Architecture & System Specification: Navi Voice Companion Daemon (v2)
 
 ## 1. Overview & Objectives
 
-The goal of this project is to build an always-on, low-overhead system voice assistant daemon in **Rust** designed to run 24/7 on an Arch Linux system running the **Niri** Wayland compositor and the **DankMaterialShell (DMS)** desktop environment.
+**Navi** is an always-on, low-overhead desktop voice companion written in **Rust** for **Nobara Linux 44** running the **Niri 26.04** Wayland compositor and **DankMaterialShell (DMS)**.
 
-### Core Metrics & Requirements
-* **Idle Resource Footprint:** < 30 MB Resident Memory (RSS), < 1% CPU utilization while idling.
-* **Latency Profile:** End-to-end response time under 400 ms from end-of-speech to first audio output.
-* **Zero Cloud Costs:** 100% local inference utilizing local SLMs (Qwen 2.5 3B), local ONNX models, and local TTS/RVC on an Nvidia GPU.
-* **Security & Determinism:** Explicit confirmation barriers for destructive operations, sudo, and SSH; intelligent window disambiguation for Kitty terminals in Niri.
+Unlike a static voice macro runner or fixed character bot, Navi is designed around four core principles:
+- **Zero Idle VRAM:** `0 MB` GPU VRAM in `Idle`. Only a lightweight CPU-only ONNX wake word detector (`"Oye Navi"`) stays active 24/7 (~15–25 MB RAM, ~1–3% of one CPU core).
+- **Predictive Pre-Warming:** Transitioning `Idle -> Listening` immediately warms the local Ollama model (`qwen3:4b`) in the background while the user is speaking, eliminating cold-start latency while keeping strict VRAM budgets on a **4 GB VRAM** GPU (RTX 3050 Mobile).
+- **Safe Desktop Agency:** Real Niri 26.04 IPC, Kitty remote inspection/execution (`ls`, `get-text`, `send-text`), Neovim RPC, and a fail-closed 3-tier `PolicyEngine` with interactive DMS confirmation popovers and voice approval.
+- **Persistent Companion Memory & Emergent Personality:** A dedicated human-readable **Obsidian vault** (`~/NaviVault`) indexed by **SQLite FTS5**, enabling long-term memory and an evolving personality shaped by the user's real workflow instead of a hardcoded character script.
 
 ---
 
-## 2. System Architecture
+## 2. Target Hardware & OS Constraints
+
+- **OS / Desktop:** Nobara Linux 44 (Fedora 44 base), PipeWire (`libpipewire-module-echo-cancel`), Niri 26.04, Kitty, DankMaterialShell.
+- **CPU / RAM:** Intel Core i7-12650H (16 threads), 16 GB RAM.
+- **GPU:** NVIDIA RTX 3050 Mobile (**4 GB VRAM hard ceiling**).
+- **Configuration & Data Paths:**
+  - Config: `~/.config/navi/config.toml`
+  - State & Models: `~/.local/share/navi/memory.db`, `~/.local/share/navi/models/`
+  - IPC Socket: `$XDG_RUNTIME_DIR/navi.sock`
+  - Obsidian Vault: `~/NaviVault`
+
+---
+
+## 3. System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Hardware_IO ["Audio I/O (Rust / cpal / rodio)"]
-        Mic["Microphone (PipeWire 48kHz)"] --> Resample["Resampler (rubato -> 16kHz mono f32)"]
-        Resample --> AudioRing["Circular Audio Buffer"]
-        Speaker["Audio Output (rodio)"]
+    subgraph Audio_IO ["Audio I/O (PipeWire + cpal)"]
+        Mic["Microphone (PipeWire + echo-cancel)"] --> Ring["Lock-Free SPSC Ring Buffer"]
+        Ring --> Resample["Dedicated Worker: rubato -> 16 kHz mono"]
+        Speaker["Audio Output (cpal + rubato)"]
     end
 
-    subgraph State_Machine ["FSM & Daemon Orchestrator (Rust / Tokio)"]
-        FSM{"Daemon State Machine\n(Idle | Listening | Thinking | Confirming | Speaking)"}
-        AudioRing --> FSM
+    subgraph Always_On ["Always-On CPU Layer (0 MB VRAM)"]
+        OWW["openWakeWord ONNX ('Oye Navi')"]
+        VAD["Silero VAD ONNX"]
     end
 
-    subgraph Audio_Intelligence ["Audio Ingestion (ONNX Runtime / ort)"]
-        OWW["openWakeWord ('Oye Teto')"]
-        VAD["Silero VAD (Speech Boundary Detection)"]
+    subgraph Core ["Orchestrator & FSM (Tokio)"]
+        FSM["DaemonFsm (Idle | Listening | Thinking | Confirming | Speaking) + Live Mode"]
+        Policy["3-Tier PolicyEngine + PendingConfirmation"]
+        Cancel["Per-Turn CancellationToken"]
     end
 
-    subgraph Cognitive_Layer ["Reasoning & Memory"]
-        STT["Whisper.cpp / sherpa-onnx (Speech to Text)"]
-        LLM["Qwen 2.5 3B-Instruct (Ollama / llama.cpp local HTTP API)"]
-        MemDB[("SQLite Few-Shot Store + fastembed-rs")]
+    subgraph On_Demand ["On-Demand Inference Layer"]
+        STT["whisper.cpp CPU (16 threads)"]
+        LLM["LlmClient: Ollama /api/chat (qwen3:4b, qwen3-vl:2b) + Future Cloud Fallback"]
+        TTS["Piper CPU TTS (Sentence Streaming)"]
+        Conv["VoiceConverter Hook (Noop default, future RVC)"]
     end
 
-    subgraph Synthesis_Pipeline ["Voice Synthesis (Middle-Ground Architecture)"]
-        Piper["Piper TTS (Base Spanish Phonemes ~50ms)"]
-        RVC["RVC Voice Conversion (Kasane Teto VCV ~100ms on CUDA)"]
-        Piper --> RVC
-        RVC --> Speaker
+    subgraph Memory ["Companion Memory & Personality"]
+        Vault["Obsidian Vault (~/NaviVault: Identity, Memory, Daily, Notes)"]
+        SQLite["SQLite (Turns, Audit Log, FTS5 Index)"]
+        Prompt["Dynamic PromptProvider"]
     end
 
-    subgraph System_Integration ["Environment & Desktop (Niri & DMS)"]
-        NiriIPC["Niri IPC (niri msg --json windows)"]
-        KittyIPC["Kitty Remote Control (kitty @ send-text)"]
-        Subprocess["Headless Subprocess Execution (tokio::process)"]
-        DmsSocket["Unix Domain Socket (/run/user/1000/teto.sock)"]
-        DmsWidget["DankMaterialShell QML Widget (DankBar)"]
+    subgraph Desktop ["Desktop & UI Integration"]
+        Niri["Niri 26.04 IPC ($NIRI_SOCKET + event-stream)"]
+        Kitty["Kitty Remote (ls, get-text, send-text)"]
+        Nvim["Neovim RPC (--listen)"]
+        SysTools["Zero-VRAM Tools (wpctl, playerctl, metrics, songrec)"]
+        DMS["Unix Socket (navi.sock) <-> DMS Widget & Confirm Popover"]
     end
 
-    FSM <--> OWW
-    FSM <--> VAD
-    FSM --> STT
-    STT --> LLM
-    LLM <--> MemDB
-    LLM --> FSM
-    FSM --> Piper
-    FSM <--> NiriIPC
-    FSM --> KittyIPC
-    FSM --> Subprocess
-    FSM <--> DmsSocket
-    DmsSocket <--> DmsWidget
+    Resample --> OWW
+    Resample --> VAD
+    OWW --> FSM
+    VAD --> FSM
+    FSM -- "Idle->Listening preload" --> LLM
+    FSM --> STT --> LLM
+    Prompt --> LLM
+    Vault <--> SQLite --> Prompt
+    LLM --> Policy
+    Policy --> Niri
+    Policy --> Kitty
+    Policy --> Nvim
+    Policy --> SysTools
+    Policy -- "Level 2 Confirm" --> DMS
+    LLM -- "Sentence Stream" --> TTS --> Conv --> Speaker
+    FSM <--> DMS
 ```
 
 ---
 
-## 3. Subsystem Breakdown
+## 4. Subsystem Design
 
-### 3.1. Audio Ingestion & Activation
-* **Audio Input:** Captured via `cpal` from the default PipeWire capture device.
-* **Resampling:** Real-time conversion from native stream (typically 48kHz) to 16kHz mono float32 using `rubato`.
-* **Wake Word Engine:** `openWakeWord` running on `ort` (ONNX Runtime). Scans sliding audio windows in `Idle` state. Trigger phrase: *"Oye Teto"*.
-* **Voice Activity Detection:** `Silero VAD` activates immediately upon Wake Word trigger. Segments user audio buffer until 600–800 ms of continuous silence is detected.
+### 4.1. Audio Capture, Wake Word & VAD
+- **Real-time safety:** The CPAL audio callback performs zero heap allocations and only pushes raw frames into the SPSC ring buffer. Resampling (`rubato`) and ONNX inference run in a dedicated consumer worker (event-driven, no 10 ms idle spin loop).
+- **Wake word:** `openWakeWord` ONNX running on CPU in `Idle`, listening for the two-word phrase `"Oye Navi"`.
+- **VAD:** `Silero VAD` ONNX running in `Listening` (and `Live` mode) for accurate speech end detection and natural barge-in.
+- **Echo cancellation:** Uses PipeWire's native `libpipewire-module-echo-cancel.so` so barge-in works cleanly even over speakers.
 
-### 3.2. Cognitive & Memory Layer
-* **Transcription:** Audio buffer dispatched to local Whisper base/tiny via `whisper.cpp` server or local bindings.
-* **LLM Engine:** `Qwen 2.5 3B-Instruct` served locally via Ollama (`http://127.0.0.1:11434`) or `llama.cpp`. Configured with standard Function Calling / Tool Use schema.
-* **Dynamic Memory & Few-Shot Store:** 
-  * Local SQLite database (`~/.local/share/teto-assistant/memory.db`).
-  * Stores user interaction events, command successes, and corrections.
-  * Local semantic retrieval using `fastembed-rs` (e.g. `bge-small-en/es`) to inject validated context into LLM system prompts without model fine-tuning.
+### 4.2. Cognitive Engine, Predictive Pre-Warming & Live Mode
+- **Predictive Pre-Warming:** On `Idle -> Listening`, the daemon fires an asynchronous `POST /api/chat` (`messages: []`, `keep_alive: "45s"`) to Ollama so `qwen3:4b` (~2.5 GB Q4) loads into VRAM while the user is still speaking.
+- **Model Routing (Option B -> Option C):**
+  - Default daily turns: local `qwen3:4b` (fast, fits comfortably in 4 GB VRAM with bounded `num_ctx`).
+  - On-demand visual turns: local `qwen3-vl:2b` (~1.9 GB) using `niri msg action screenshot-window --id <ID> --path <tmp>`.
+  - Extensible `LlmClient` supporting future Option C cloud multimodal endpoints via `config.toml` without architectural changes.
+- **Live Conversation Mode (`single_turn` vs `live`):**
+  - Entered/exited naturally via tool call `set_conversation_mode("live" | "standby")`, DMS button, or Niri keybind.
+  - Loops `Speaking -> Listening` without repeating the wake word, keeps `keep_alive: "2m"` while active, streams LLM output sentence-by-sentence into Piper TTS, supports instant barge-in cancellation, and auto-exits after configurable silence (e.g. 30–45 s), sending `keep_alive: 0` to release VRAM and triggering session summary consolidation.
+- **Protocol correctness:** Proper `tool_call_id` propagation, support for both string and JSON-object tool arguments, no duplicate user-turn insertion, and per-turn `CancellationToken` across STT/LLM/TTS/playback.
 
-### 3.3. Speech Synthesis (TTS + RVC)
-* **Base Generation:** `Piper TTS` generates neutral Spanish speech audio from LLM response text in ~50 ms.
-* **Timbre Conversion:** Audio is piped to an RVC (Retrieval-based Voice Conversion) model trained with the clean `重音テト連続音` (Kasane Teto VCV) dataset. Running on the Nvidia GPU via LibTorch / ONNX, converting pitch and formants to Kasane Teto's signature vocal color in ~100 ms.
-* **Playback:** Handled smoothly by `rodio` with barge-in support (if user says *"Oye Teto"* while Teto is speaking, playback immediately pauses).
+### 4.3. 3-Tier Policy Engine & Interactive Confirmations
+Every registered tool declares an explicit security tier instead of relying on fragile substring matching:
+- **Level 0 (Read-Only):** Immediate execution (window/workspace queries, Kitty `get-text`, system metrics, git status, vault reads).
+- **Level 1 (Reversible Desktop State):** Immediate execution + subtle DMS status update (focus/move window, switch/rename workspace, toggle overview, volume/media controls, allowlisted app launch).
+- **Level 2 (Destructive / Privileged / Arbitrary Shell):** Transitions FSM to `State::Confirming` with a `PendingConfirmation` (20 s TTL). Displays command, target, and risk in an interactive DMS popover (`[Approve]` / `[Reject]` / optional safe-pattern allowlist, never for `sudo`/`rm`/`ssh`/`shutdown`) while also accepting clear voice confirmation (`sí`/`dale` vs `no`/`cancelá`). Strictly fail-closed on ambiguity or timeout; every decision is audited in SQLite `tool_executions`.
 
-### 3.4. System Execution & Niri / Kitty Integration
-* **Niri IPC Integration:**
-  * Queries `niri msg --json windows` to inspect open windows, coordinates, workspace IDs, and focus state.
-* **Terminal Disambiguation Hierarchy:**
-  1. **Focused Window:** If an active Kitty window has focus (`is_focused: true`), default target candidate.
-  2. **Window Title & Active Child Process:** Disambiguate by window title (e.g. current project path) and active foreground command via `/proc/<pid>/task/`.
-  3. **Workspace ID:** Tie-breaker if multiple identical terminals exist (e.g. multiple `agy` sessions).
-* **Execution Boundary:**
-  * **Headless (Subprocess):** Read-only queries (system status, battery, weather) run silently; results summarized verbally.
-  * **Interactive (Kitty Remote):** Commands targeting the terminal use `kitty @ send-text --match id:<window_id>`.
-  * **Security Gate:** Actions involving `sudo`, destructive operations (`rm`, `kill`), `ssh`, or interactive user confirmation prompt the user for an explicit verbal *"Sí"* or *"No"* before dispatching.
+### 4.4. Niri 26.04, Kitty & Neovim Integration
+- **Niri IPC (`$NIRI_SOCKET`):** Resolves workspaces across 3 tiers: (1) explicit workspace `name` (`set-workspace-name` / `focus-workspace`), (2) monitor index `idx`, and (3) semantic window content (`app_id` + `title`). Maintains an optional event-stream mirror for instant resolution.
+- **Kitty Remote Control:** Uses `allow_remote_control yes` + `listen_on unix:...`, resolving Kitty's internal window ID via `kitty @ --to ... ls` matched by PID/title before calling `send-text` or `get-text` (eliminating the v1 Niri-ID mismatch).
+- **Neovim RPC:** Connects to `--listen` sockets to read the active buffer/cursor and perform targeted edits backed by Neovim's native undo tree.
 
-### 3.5. Desktop Feedback (DankMaterialShell)
-* **IPC Transport:** Unix Domain Socket located at `/run/user/<UID>/teto-assistant.sock`.
-* **Protocol:** Lightweight JSON-RPC or newline-delimited JSON events:
-  ```json
-  {"state": "listening", "detail": "Waiting for speech..."}
-  {"state": "thinking", "detail": "Querying Qwen 2.5..."}
-  {"state": "confirming", "command": "sudo pacman -Syu", "target": "Kitty (WS 1)"}
-  {"state": "speaking"}
-  {"state": "idle"}
-  ```
-* **DMS Plugin:** Located at `~/.config/DankMaterialShell/plugins/tetoAssistant/`. Contains `plugin.json` and `TetoWidget.qml` displaying dynamic status icon and wave animation in DankBar.
+### 4.5. Persistent Companion Memory & Obsidian Vault (`~/NaviVault`)
+- **Vault Layout:**
+  - `00_Identity/Personality.md` — compact living personality profile (~150–300 tokens), user-inspectable and editable.
+  - `01_Memory/` — durable facts, preferences, projects, and recurring context.
+  - `02_Daily/` — concise daily/session summaries written automatically after Live sessions.
+  - `03_Notes/` — voice-dictated notes and reminders.
+- **SQLite FTS5 Index:** Automatically indexes vault Markdown files for sub-millisecond full-text recall (`0 MB` VRAM, ~2 MB RAM), feeding a dynamic `PromptProvider` that composes `[base instructions + living personality + retrieved context]`.
 
 ---
 
-## 4. Phased Implementation Roadmap
+## 5. Phased Implementation Roadmap
 
-* [ ] **Phase 1: Audio Core & State Machine**
-  * Initialize Cargo workspace with `cpal`, `rubato`, and `tokio`.
-  * Implement streaming audio capture, 16kHz resampling, and lock-free ring buffer.
-  * Implement FSM (`Idle`, `Listening`, `Thinking`, `Speaking`).
-* [ ] **Phase 2: Wake Word & VAD Integration**
-  * Integrate ONNX Runtime (`ort`) for `openWakeWord` ("Oye Teto") and `Silero VAD`.
-  * Validate wake triggers and silence cutoff.
-* [ ] **Phase 3: Cognitive & Tool Calling Layer**
-  * Integrate local Whisper STT.
-  * Build Ollama/Qwen 2.5 client with tool definitions.
-  * Implement SQLite event sourcing and memory retrieval with `fastembed-rs`.
-* [ ] **Phase 4: Niri IPC, Kitty Control & Security Gate**
-  * Implement Niri window discovery and terminal disambiguation logic.
-  * Implement security barrier for voice confirmation.
-* [ ] **Phase 5: Voice Synthesis Pipeline (Piper + RVC)**
-  * Set up Piper TTS Spanish generation.
-  * Prepare RVC model from extracted Kasane Teto VCV samples.
-  * Connect output stream to `rodio`.
-* [ ] **Phase 6: DMS Widget & Systemd Service**
-  * Implement Unix Domain Socket IPC server in Rust.
-  * Build QML widget for DankMaterialShell.
-  * Package as `systemd --user` unit.
+- **Phase 0 — Repo Migration & Nobara 44 Environment Setup**
+  - Preserve Arch-era work on `legacy-arch-wip`, branch clean `v2`, rename codebase/assets to `navi`, and update architecture specification.
+  - Install Nobara 44 dependencies (`alsa-lib-devel`, `cmake`, `playerctl`), Rust toolchain (`rustup`), `ollama` + `qwen3:4b`, `whisper.cpp`, `piper` + Spanish voice, and ONNX models (`openWakeWord`, `Silero VAD`).
+  - Configure Kitty remote control socket and PipeWire `echo-cancel`; verify `cargo test` green.
+- **Phase 1 — Real Voice Core, Predictive Pre-Warming & Live Mode**
+  - Add `config.toml` loader; replace mock wake word and VAD with real ONNX inference outside the CPAL RT callback; make STT async; build native Ollama `/api/chat` client with pre-warming, `keep_alive` control, proper `tool_call_id`, sentence-streaming Piper TTS (`NoopVoiceConverter` default), per-turn cancellation, and Live mode with barge-in.
+- **Phase 2 — Niri 26.04, Kitty/Neovim, PolicyEngine & DMS Popover**
+  - Replace `MockToolRegistry` with `LiveToolRegistry`; connect real Niri IPC (3-tier workspace resolution), Kitty (`ls`/`get-text`/`send-text`), Neovim RPC, Nobara/media tools (`wpctl`, `playerctl`, system metrics); wire 3-tier `PolicyEngine` + `State::Confirming` + SQLite audit + interactive DMS confirmation popover.
+- **Phase 3 — Obsidian `NaviVault`, SQLite FTS5 & Evolving Personality**
+  - Initialize `~/NaviVault`, implement FTS5 Markdown indexer, dynamic `PromptProvider`, voice note tools, and end-of-session reflection/consolidation loop.
+- **Phase 4 — Pluggable Extensions**
+  - On-demand window vision (`screenshot-window` -> `qwen3-vl:2b`), `AT-SPI2` accessibility inspection for GTK/Dolphin, audio fingerprinting (`songrec`), Option C hybrid cloud escalation, and optional RVC voice conversion.
