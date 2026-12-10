@@ -1,5 +1,6 @@
 use navi::audio::buffer::AudioRingBuffer;
-use navi::audio::source::{AudioSource, CpalAudioSource};
+use navi::audio::resampler::Resampler;
+use navi::audio::source::{AudioSource, CpalAudioSource, recommended_chunk_size};
 use navi::cognitive::OllamaLlmClient;
 use navi::cognitive::engine::CognitiveEngine;
 use navi::config::NaviConfig;
@@ -8,8 +9,8 @@ use navi::desktop::kitty::CliKittyClient;
 use navi::desktop::niri::CliNiriClient;
 use navi::detector::accumulator::SpeechAccumulator;
 use navi::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
-use navi::detector::vad::{EnergyVadDetector, VAD_CHUNK_SIZE};
-use navi::detector::wakeword::MockWakeWordDetector;
+use navi::detector::vad::{EnergyVadDetector, SileroVadDetector, VAD_CHUNK_SIZE};
+use navi::detector::wakeword::OpenWakeWordDetector;
 use navi::fsm::engine::DaemonFsm;
 use navi::fsm::state::{Event, State};
 use navi::ipc::{IpcCommand, UnixIpcServer};
@@ -22,7 +23,7 @@ use navi::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
 use navi::tools::registry::MockToolRegistry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -44,6 +45,27 @@ fn u8_to_state(val: u8) -> State {
         3 => State::Speaking,
         4 => State::Confirming,
         _ => State::Idle,
+    }
+}
+
+enum ActiveVad {
+    Silero(Box<SileroVadDetector>),
+    Energy(EnergyVadDetector),
+}
+
+impl ActiveVad {
+    fn process_chunk(&mut self, chunk: &[f32; VAD_CHUNK_SIZE]) -> Result<VadStatus, String> {
+        match self {
+            Self::Silero(v) => v.process_chunk(chunk).map_err(|e| e.to_string()),
+            Self::Energy(v) => v.process_chunk(chunk).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Silero(v) => v.reset(),
+            Self::Energy(v) => v.reset(),
+        }
     }
 }
 
@@ -78,21 +100,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Initialize circular audio buffer from config (samples = sample_rate_hz * ring_buffer_secs)
-    let buffer_capacity = (config.audio.sample_rate_hz as usize)
+    // Allocate raw ring buffer generous enough for high-rate stereo PipeWire capture (48kHz * 2ch * secs)
+    let raw_capacity = 48_000usize
+        .saturating_mul(2)
         .saturating_mul(config.audio.ring_buffer_secs as usize);
-    let buffer = AudioRingBuffer::new(buffer_capacity);
+    let buffer = AudioRingBuffer::new(raw_capacity);
     let mut rx = buffer.rx;
+    let audio_notify = Arc::new(Notify::new());
 
-    // Initialize CPAL audio source from configured or default device
+    // Start lock-free, allocation-free raw audio capture; resampling happens off the RT thread
     let mut source = CpalAudioSource::new(config.audio.input_device.clone());
-    match source.start(buffer.tx) {
-        Ok(()) => info!("Audio capture pipeline started successfully"),
-        Err(err) => warn!(
-            "Could not start audio capture device (headless mode active): {}",
-            err
-        ),
-    }
+    let stream_info = match source.start_raw(buffer.tx, Arc::clone(&audio_notify)) {
+        Ok(info_cfg) => {
+            info!(
+                "Raw audio capture started ({} Hz, {} ch; resampling off RT thread)",
+                info_cfg.sample_rate, info_cfg.channels
+            );
+            Some(info_cfg)
+        }
+        Err(err) => {
+            warn!(
+                "Could not start audio capture device (headless mode active): {}",
+                err
+            );
+            None
+        }
+    };
 
     // Initialize Desktop Automation & Terminal Disambiguator
     let niri_client = Arc::new(CliNiriClient::new());
@@ -161,7 +194,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
-    // Phase 6: Unix Domain Socket IPC Server & Inbound Command Handler
+    // Real ONNX Wake Word detector (CPU-only, 0 MB VRAM)
+    let mut ww_detector = if config.wakeword.enabled {
+        match OpenWakeWordDetector::from_models(
+            &config.wakeword.melspectrogram_model,
+            &config.wakeword.embedding_model,
+            &config.wakeword.classifier_model,
+            config.wakeword.threshold,
+        ) {
+            Ok(det) => {
+                info!(
+                    "openWakeWord ONNX initialized for '{}' (threshold: {:.2}, CPU-only)",
+                    config.wakeword.phrase, config.wakeword.threshold
+                );
+                Some(det)
+            }
+            Err(err) => {
+                warn!(
+                    "openWakeWord models unavailable ({}); voice wake disabled (IPC trigger active)",
+                    err
+                );
+                None
+            }
+        }
+    } else {
+        info!("Wake word detection disabled by configuration");
+        None
+    };
+
+    // Real ONNX Silero VAD v5 detector with explicit fallback to RMS energy VAD
+    let max_listening_ms = config.vad.max_listening_secs.saturating_mul(1000);
+    let mut vad_detector = match SileroVadDetector::new(
+        &config.vad.model_path,
+        config.vad.speech_threshold,
+        config.vad.silence_timeout_ms,
+    ) {
+        Ok(silero) => {
+            info!(
+                "Silero VAD v5 ONNX initialized (threshold: {:.2}, silence: {} ms)",
+                config.vad.speech_threshold, config.vad.silence_timeout_ms
+            );
+            ActiveVad::Silero(Box::new(silero.with_max_listening_ms(max_listening_ms)))
+        }
+        Err(err) => {
+            warn!(
+                "Silero VAD ONNX unavailable ({}); falling back to EnergyVadDetector",
+                err
+            );
+            ActiveVad::Energy(
+                EnergyVadDetector::new(0.015, config.vad.silence_timeout_ms)
+                    .with_max_listening_ms(max_listening_ms),
+            )
+        }
+    };
+
+    // Unix Domain Socket IPC Server & Inbound Command Handler
     let ipc_server = Arc::new(match config.daemon.socket_path {
         Some(ref path) => UnixIpcServer::new(path.clone()),
         None => UnixIpcServer::with_default_path(),
@@ -220,7 +307,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("Could not start IPC server (desktop widget offline): {}", e);
     }
 
-    // Ingestion worker consuming resampled audio from ring buffer
+    // Event-driven ingestion worker: wakes on Notify (zero 10 ms idle spin),
+    // resamples raw PipeWire audio off the RT thread, and feeds ONNX wake word / VAD.
     let fsm_ingest = Arc::clone(&fsm);
     let stt_ingest = Arc::clone(&stt_engine);
     let cog_ingest = Arc::clone(&cognitive_engine);
@@ -228,32 +316,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let voice_ingest = Arc::clone(&voice_engine);
     let sink_ingest = Arc::clone(&audio_sink);
     let cancel_ingest = Arc::clone(&current_playback_cancel);
-
-    let wake_threshold = config.wakeword.threshold;
     let wake_phrase = config.wakeword.phrase.clone();
-    let vad_silence_ms = config.vad.silence_timeout_ms;
     let max_recent_turns = config.memory.max_recent_turns;
 
     let ingestion_worker = tokio::spawn(async move {
-        let mut sample_batch = [0.0f32; 160];
-        let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE);
-        let mut ww_detector = MockWakeWordDetector::new(wake_threshold);
-        let mut vad_detector = EnergyVadDetector::new(0.015, vad_silence_ms);
+        let mut resampler = stream_info.and_then(|cfg| {
+            let chunk_size = recommended_chunk_size(cfg.sample_rate);
+            match Resampler::new(cfg.sample_rate, cfg.channels, chunk_size) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    error!("Failed to initialize audio resampler: {}", err);
+                    None
+                }
+            }
+        });
+
+        let mut raw_batch = vec![0.0f32; 4096];
+        let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE * 2);
         let mut accumulator = SpeechAccumulator::default();
         let session_id = "daemon_session_active";
+        let mut last_state = State::Idle;
 
         loop {
-            let read = AudioRingBuffer::read_samples(&mut rx, &mut sample_batch);
-            if read > 0 {
+            audio_notify.notified().await;
+
+            loop {
+                let read = AudioRingBuffer::read_samples(&mut rx, &mut raw_batch);
+                if read == 0 {
+                    break;
+                }
+
+                let samples_16k = if let Some(ref mut r) = resampler {
+                    match r.resample(&raw_batch[..read]) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            warn!("Audio resampling error: {}", err);
+                            continue;
+                        }
+                    }
+                } else {
+                    raw_batch[..read].to_vec()
+                };
+
+                if samples_16k.is_empty() {
+                    continue;
+                }
+
                 let current_state = {
                     let locked = fsm_ingest.lock().await;
                     locked.state()
                 };
 
+                // Reset VAD and accumulator cleanly on every transition into Listening
+                if last_state != State::Listening && current_state == State::Listening {
+                    accumulator.clear();
+                    vad_chunk_buffer.clear();
+                    vad_detector.reset();
+                }
+                last_state = current_state;
+
                 match current_state {
                     State::Idle => {
-                        if let Ok(WakeWordStatus::Detected { confidence }) =
-                            ww_detector.process_frame(&sample_batch[..read])
+                        if let Some(ref mut detector) = ww_detector
+                            && let Ok(WakeWordStatus::Detected { confidence }) =
+                                detector.process_frame(&samples_16k)
                         {
                             info!(
                                 "Wake word '{}' detected (confidence: {:.2})",
@@ -264,12 +390,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             accumulator.clear();
                             vad_chunk_buffer.clear();
                             vad_detector.reset();
+                            last_state = State::Listening;
                         }
                     }
                     State::Speaking => {
                         // Instant Barge-In interruption (<20ms)
-                        if let Ok(WakeWordStatus::Detected { confidence }) =
-                            ww_detector.process_frame(&sample_batch[..read])
+                        if let Some(ref mut detector) = ww_detector
+                            && let Ok(WakeWordStatus::Detected { confidence }) =
+                                detector.process_frame(&samples_16k)
                         {
                             info!(
                                 "Barge-in wake word detected while Speaking (confidence: {:.2}). Halting playback.",
@@ -284,11 +412,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             accumulator.clear();
                             vad_chunk_buffer.clear();
                             vad_detector.reset();
+                            last_state = State::Listening;
                         }
                     }
                     State::Listening => {
-                        vad_chunk_buffer.extend_from_slice(&sample_batch[..read]);
-                        accumulator.push_samples(&sample_batch[..read]);
+                        vad_chunk_buffer.extend_from_slice(&samples_16k);
+                        accumulator.push_samples(&samples_16k);
 
                         while vad_chunk_buffer.len() >= VAD_CHUNK_SIZE {
                             let mut chunk = [0.0f32; VAD_CHUNK_SIZE];
@@ -300,12 +429,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     speech_ended: true, ..
                                 }) => {
                                     info!(
-                                        "Speech boundary detected (cutoff @ 700ms silence). Flushing speech buffer ({} samples).",
+                                        "Speech boundary detected. Flushing speech buffer ({} samples).",
                                         accumulator.len()
                                     );
                                     let speech_samples = accumulator.flush();
                                     let mut locked = fsm_ingest.lock().await;
                                     let _ = locked.dispatch(Event::SpeechEnd);
+                                    last_state = State::Thinking;
 
                                     let fsm_task = Arc::clone(&fsm_ingest);
                                     let stt_task = Arc::clone(&stt_ingest);
@@ -365,19 +495,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                 let fsm_play =
                                                                     Arc::clone(&fsm_task);
                                                                 tokio::spawn(async move {
-                                                                    match sink_task.play(audio, cancel_token).await {
-                                                                        Ok(PlaybackStatus::Completed) => {
-                                                                            info!("Playback completed normally. Emitting PlaybackComplete.");
-                                                                            let mut locked = fsm_play.lock().await;
-                                                                            let _ = locked.dispatch(Event::PlaybackComplete);
+                                                                    match sink_task
+                                                                        .play(audio, cancel_token)
+                                                                        .await
+                                                                    {
+                                                                        Ok(
+                                                                            PlaybackStatus::Completed,
+                                                                        ) => {
+                                                                            info!(
+                                                                                "Playback completed normally. Emitting PlaybackComplete."
+                                                                            );
+                                                                            let mut locked =
+                                                                                fsm_play
+                                                                                    .lock()
+                                                                                    .await;
+                                                                            let _ = locked.dispatch(
+                                                                                Event::PlaybackComplete,
+                                                                            );
                                                                         }
-                                                                        Ok(PlaybackStatus::Cancelled) => {
-                                                                            info!("Playback cancelled by barge-in.");
+                                                                        Ok(
+                                                                            PlaybackStatus::Cancelled,
+                                                                        ) => {
+                                                                            info!(
+                                                                                "Playback cancelled by barge-in."
+                                                                            );
                                                                         }
                                                                         Err(err) => {
-                                                                            error!("Playback error: {}. Returning to Idle.", err);
-                                                                            let mut locked = fsm_play.lock().await;
-                                                                            let _ = locked.dispatch(Event::PlaybackComplete);
+                                                                            error!(
+                                                                                "Playback error: {}. Returning to Idle.",
+                                                                                err
+                                                                            );
+                                                                            let mut locked =
+                                                                                fsm_play
+                                                                                    .lock()
+                                                                                    .await;
+                                                                            let _ = locked.dispatch(
+                                                                                Event::PlaybackComplete,
+                                                                            );
                                                                         }
                                                                     }
                                                                 });
@@ -428,7 +582,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
     });
 
