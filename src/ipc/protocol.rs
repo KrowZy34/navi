@@ -17,6 +17,7 @@ pub enum IpcCommand {
     TriggerWake,
     Cancel,
     Confirm,
+    SetLiveMode { enabled: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +92,10 @@ mod tests {
 
         let cmd: IpcCommand = serde_json::from_str(r#"{"command":"confirm"}"#).unwrap();
         assert_eq!(cmd, IpcCommand::Confirm);
+
+        let cmd_live: IpcCommand =
+            serde_json::from_str(r#"{"command":"set_live_mode","enabled":true}"#).unwrap();
+        assert_eq!(cmd_live, IpcCommand::SetLiveMode { enabled: true });
 
         let malformed = serde_json::from_str::<IpcCommand>(r#"{"command":"unknown_action"}"#);
         assert!(malformed.is_err());

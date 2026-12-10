@@ -3,7 +3,8 @@ use navi::audio::resampler::Resampler;
 use navi::audio::source::{AudioSource, CpalAudioSource, recommended_chunk_size};
 use navi::cognitive::OllamaLlmClient;
 use navi::cognitive::engine::CognitiveEngine;
-use navi::config::NaviConfig;
+use navi::cognitive::traits::ToolDefinition;
+use navi::config::{NaviConfig, SttBackend};
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
 use navi::desktop::niri::CliNiriClient;
@@ -17,12 +18,16 @@ use navi::ipc::{IpcCommand, UnixIpcServer};
 use navi::memory::sqlite::SqliteMemoryStore;
 use navi::memory::traits::MemoryStore;
 use navi::playback::{AudioSink, CpalAudioSink, PlaybackStatus};
-use navi::stt::WhisperHttpSttEngine;
 use navi::stt::traits::{SttEngine, SttResult};
-use navi::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
+use navi::stt::{WhisperCliSttEngine, WhisperHttpSttEngine};
+use navi::synthesis::error::SynthesisError;
+use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
+use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
 use navi::tools::registry::MockToolRegistry;
+use navi::tools::traits::ToolSecurity;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Instant;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -69,6 +74,78 @@ impl ActiveVad {
     }
 }
 
+enum ActiveStt {
+    Cli(WhisperCliSttEngine),
+    Http(WhisperHttpSttEngine),
+}
+
+impl ActiveStt {
+    async fn transcribe(&self, audio: &[f32]) -> Result<SttResult, navi::stt::SttError> {
+        match self {
+            Self::Cli(cli) => cli.transcribe(audio).await,
+            Self::Http(http) => http.transcribe(audio).await,
+        }
+    }
+}
+
+enum ActiveVoiceConverter {
+    Noop(NoopVoiceConverter),
+    Rvc(RvcConverter),
+}
+
+impl VoiceConverter for ActiveVoiceConverter {
+    async fn convert(&self, input: &AudioBuffer) -> Result<AudioBuffer, SynthesisError> {
+        match self {
+            Self::Noop(noop) => noop.convert(input).await,
+            Self::Rvc(rvc) => rvc.convert(input).await,
+        }
+    }
+}
+
+async fn cancel_active_turn(slot: &Arc<Mutex<Option<CancellationToken>>>) {
+    let mut guard = slot.lock().await;
+    if let Some(token) = guard.take() {
+        token.cancel();
+    }
+}
+
+fn spawn_prewarm(
+    llm: Arc<OllamaLlmClient>,
+    prewarm_enabled: bool,
+    live_mode: &Arc<AtomicBool>,
+    keep_alive_idle: &str,
+    keep_alive_live: &str,
+) {
+    if !prewarm_enabled {
+        return;
+    }
+    let ttl = if live_mode.load(Ordering::SeqCst) {
+        keep_alive_live.to_string()
+    } else {
+        keep_alive_idle.to_string()
+    };
+    tokio::spawn(async move {
+        if let Err(err) = llm.preload(&ttl).await {
+            warn!("Predictive LLM preload failed (non-fatal): {}", err);
+        } else {
+            info!("Predictive LLM preload ready (keep_alive={})", ttl);
+        }
+    });
+}
+
+fn spawn_unload(llm: Arc<OllamaLlmClient>, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        if let Err(err) = llm.unload().await {
+            warn!("Failed to unload LLM VRAM: {}", err);
+        } else {
+            info!("LLM unloaded from VRAM (keep_alive=0)");
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config, config_source) = NaviConfig::load_or_default()?;
@@ -83,12 +160,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => info!("No config file found; using default Navi configuration"),
     }
 
-    // Initialize deterministic state machine
+    // Initialize deterministic state machine and Live conversation mode flag
     let (fsm, mut state_rx) = DaemonFsm::new(32);
     let initial_state = fsm.state();
     let current_state_atomic = Arc::new(AtomicU8::new(state_to_u8(initial_state)));
     let ipc_state_rx = fsm.subscribe();
     let fsm = Arc::new(Mutex::new(fsm));
+    let live_mode = Arc::new(AtomicBool::new(false));
     info!("FSM initialized in state: {:?}", initial_state);
 
     // Spawn state change observer and atomic state cache updater
@@ -100,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Allocate raw ring buffer generous enough for high-rate stereo PipeWire capture (48kHz * 2ch * secs)
+    // Allocate raw ring buffer generous enough for high-rate stereo PipeWire capture
     let raw_capacity = 48_000usize
         .saturating_mul(2)
         .saturating_mul(config.audio.ring_buffer_secs as usize);
@@ -134,9 +212,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&niri_client),
         Arc::clone(&kitty_client),
     ));
-    info!("Desktop automation & TerminalDisambiguator initialized");
 
-    // Cognitive Subsystem components
+    // Cognitive & Memory Subsystem components
     if let Some(parent) = config.memory.sqlite_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -147,19 +224,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SqliteMemoryStore::new(&sqlite_path_str)
             .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
     );
-    let stt_endpoint = config
-        .stt
-        .http_endpoint
-        .as_deref()
-        .unwrap_or("http://127.0.0.1:8089/inference");
-    let stt_engine = Arc::new(WhisperHttpSttEngine::new(stt_endpoint));
+
+    let stt_engine = Arc::new(match config.stt.backend {
+        SttBackend::WhisperCli => ActiveStt::Cli(WhisperCliSttEngine::new(
+            &config.stt.binary_path,
+            &config.stt.model_path,
+            &config.stt.language,
+            config.stt.threads,
+            &config.stt.initial_prompt,
+        )),
+        SttBackend::WhisperHttp => {
+            let endpoint = config
+                .stt
+                .http_endpoint
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:8089/inference");
+            ActiveStt::Http(
+                WhisperHttpSttEngine::new(endpoint)
+                    .with_language(&config.stt.language)
+                    .with_prompt(&config.stt.initial_prompt),
+            )
+        }
+    });
+
+    let llm_client = OllamaLlmClient::new(&config.llm.base_url, &config.llm.model)
+        .with_num_ctx(config.llm.num_ctx)
+        .with_temperature(config.llm.temperature)
+        .with_keep_alive(&config.llm.keep_alive_idle);
+    let llm_lifecycle = Arc::new(llm_client.clone());
+
     let mut tool_registry = MockToolRegistry::new();
+
+    // Register natural-language Live conversation mode toggle tool
+    let live_flag_tool = Arc::clone(&live_mode);
+    let llm_tool = Arc::clone(&llm_lifecycle);
+    let keep_idle_tool = config.llm.keep_alive_idle.clone();
+    let keep_live_tool = config.llm.keep_alive_live.clone();
+    tool_registry.register_tool_sync(
+        ToolDefinition {
+            name: "set_conversation_mode".to_string(),
+            description: "Activa o desactiva el modo de conversación continua (live o standby)"
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["live", "standby"],
+                        "description": "Usa 'live' para seguir conversando sin repetir wake word, o 'standby' para volver a espera"
+                    }
+                },
+                "required": ["mode"]
+            }),
+        },
+        ToolSecurity::Safe,
+        move |args| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(args).map_err(|e| format!("Invalid JSON: {}", e))?;
+            match parsed["mode"].as_str() {
+                Some("live") => {
+                    live_flag_tool.store(true, Ordering::SeqCst);
+                    llm_tool.set_keep_alive(&keep_live_tool);
+                    Ok("Modo conversación continua (Live) activado.".to_string())
+                }
+                Some("standby") => {
+                    live_flag_tool.store(false, Ordering::SeqCst);
+                    llm_tool.set_keep_alive(&keep_idle_tool);
+                    Ok("Modo espera activado.".to_string())
+                }
+                _ => Err("Invalid mode: expected 'live' or 'standby'".to_string()),
+            }
+        },
+    );
 
     // Register live disambiguator command execution into tool registry
     let dis_clone = Arc::clone(&disambiguator);
     tool_registry.register_tool(
         navi::tools::desktop::execute_terminal_command_schema(),
-        navi::tools::traits::ToolSecurity::Safe,
+        ToolSecurity::Safe,
         move |args| {
             let dis = Arc::clone(&dis_clone);
             let args_str = args.to_string();
@@ -178,21 +320,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let tool_registry = Arc::new(tool_registry);
-    let llm_client = OllamaLlmClient::new(&config.llm.base_url, &config.llm.model);
     let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
 
-    // Voice Synthesis & Playback Subsystem
+    // Voice Synthesis & Playback Subsystem (Piper CPU -> NoopVoiceConverter by default, optional RVC)
     let tts_engine = Arc::new(
         PiperTtsEngine::new(config.tts.model_path.to_string_lossy())
-            .with_bin(config.tts.piper_bin.to_string_lossy()),
+            .with_bin(config.tts.piper_bin.to_string_lossy())
+            .with_length_scale(config.tts.length_scale),
     );
-    let rvc_converter = Arc::new(MockVoiceConverter::new());
-    let voice_engine = Arc::new(VoiceSynthesisEngine::new(tts_engine, rvc_converter));
+    let voice_converter = Arc::new(match config.tts.rvc_endpoint {
+        Some(ref endpoint) if !endpoint.trim().is_empty() => {
+            info!("RVC voice conversion enabled at '{}'", endpoint);
+            ActiveVoiceConverter::Rvc(RvcConverter::new(endpoint))
+        }
+        _ => ActiveVoiceConverter::Noop(NoopVoiceConverter::new()),
+    });
+    let voice_engine = Arc::new(VoiceSynthesisEngine::new(tts_engine, voice_converter));
     let audio_sink = Arc::new(match config.audio.output_device {
         Some(ref dev) if !dev.trim().is_empty() => CpalAudioSink::with_device(dev),
         _ => CpalAudioSink::new(),
     });
-    let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+    let active_turn_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
     // Real ONNX Wake Word detector (CPU-only, 0 MB VRAM)
     let mut ww_detector = if config.wakeword.enabled {
@@ -256,25 +404,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ipc_cmd_tx, mut ipc_cmd_rx) = mpsc::channel::<IpcCommand>(32);
 
     let fsm_cmd = Arc::clone(&fsm);
-    let cancel_cmd = Arc::clone(&current_playback_cancel);
+    let cancel_cmd = Arc::clone(&active_turn_cancel);
+    let live_cmd = Arc::clone(&live_mode);
+    let llm_cmd = Arc::clone(&llm_lifecycle);
+    let prewarm_cmd = config.llm.prewarm_on_listening;
+    let keep_idle_cmd = config.llm.keep_alive_idle.clone();
+    let keep_live_cmd = config.llm.keep_alive_live.clone();
+    let unload_live_cmd = config.llm.unload_on_live_exit;
+
     tokio::spawn(async move {
         while let Some(cmd) = ipc_cmd_rx.recv().await {
             match cmd {
                 IpcCommand::TriggerWake => {
                     info!("IPC command 'trigger_wake' received");
-                    let mut cancel_guard = cancel_cmd.lock().await;
-                    if let Some(token) = cancel_guard.take() {
-                        token.cancel();
-                    }
+                    cancel_active_turn(&cancel_cmd).await;
                     let mut locked = fsm_cmd.lock().await;
-                    let _ = locked.dispatch(Event::WakeWordDetected);
+                    if locked.dispatch(Event::WakeWordDetected).is_ok() {
+                        spawn_prewarm(
+                            Arc::clone(&llm_cmd),
+                            prewarm_cmd,
+                            &live_cmd,
+                            &keep_idle_cmd,
+                            &keep_live_cmd,
+                        );
+                    }
                 }
                 IpcCommand::Cancel => {
                     info!("IPC command 'cancel' received");
-                    let mut cancel_guard = cancel_cmd.lock().await;
-                    if let Some(token) = cancel_guard.take() {
-                        token.cancel();
-                    }
+                    let was_live = live_cmd.swap(false, Ordering::SeqCst);
+                    llm_cmd.set_keep_alive(&keep_idle_cmd);
+                    cancel_active_turn(&cancel_cmd).await;
                     let mut locked = fsm_cmd.lock().await;
                     match locked.state() {
                         State::Speaking => {
@@ -287,11 +446,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = locked.dispatch(Event::Timeout);
                         }
                     }
+                    if was_live {
+                        spawn_unload(Arc::clone(&llm_cmd), unload_live_cmd);
+                    }
                 }
                 IpcCommand::Confirm => {
                     info!("IPC command 'confirm' received");
                     let mut locked = fsm_cmd.lock().await;
                     let _ = locked.dispatch(Event::Confirmed);
+                }
+                IpcCommand::SetLiveMode { enabled } => {
+                    info!("IPC command 'set_live_mode' received (enabled={})", enabled);
+                    live_cmd.store(enabled, Ordering::SeqCst);
+                    if enabled {
+                        llm_cmd.set_keep_alive(&keep_live_cmd);
+                        let mut locked = fsm_cmd.lock().await;
+                        if locked.state() == State::Idle
+                            && locked.dispatch(Event::WakeWordDetected).is_ok()
+                        {
+                            spawn_prewarm(
+                                Arc::clone(&llm_cmd),
+                                prewarm_cmd,
+                                &live_cmd,
+                                &keep_idle_cmd,
+                                &keep_live_cmd,
+                            );
+                        }
+                    } else {
+                        llm_cmd.set_keep_alive(&keep_idle_cmd);
+                        cancel_active_turn(&cancel_cmd).await;
+                        let mut locked = fsm_cmd.lock().await;
+                        let _ = match locked.state() {
+                            State::Speaking => locked.dispatch(Event::PlaybackComplete),
+                            State::Confirming => locked.dispatch(Event::Rejected),
+                            State::Idle => Ok(State::Idle),
+                            _ => locked.dispatch(Event::Timeout),
+                        };
+                        spawn_unload(Arc::clone(&llm_cmd), unload_live_cmd);
+                    }
                 }
                 IpcCommand::GetState => {}
             }
@@ -308,16 +500,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Event-driven ingestion worker: wakes on Notify (zero 10 ms idle spin),
-    // resamples raw PipeWire audio off the RT thread, and feeds ONNX wake word / VAD.
+    // resamples raw PipeWire audio off the RT thread, and orchestrates voice turns.
     let fsm_ingest = Arc::clone(&fsm);
     let stt_ingest = Arc::clone(&stt_engine);
     let cog_ingest = Arc::clone(&cognitive_engine);
     let mem_ingest = Arc::clone(&memory_store);
     let voice_ingest = Arc::clone(&voice_engine);
     let sink_ingest = Arc::clone(&audio_sink);
-    let cancel_ingest = Arc::clone(&current_playback_cancel);
+    let cancel_ingest = Arc::clone(&active_turn_cancel);
+    let live_ingest = Arc::clone(&live_mode);
+    let llm_ingest = Arc::clone(&llm_lifecycle);
+
     let wake_phrase = config.wakeword.phrase.clone();
     let max_recent_turns = config.memory.max_recent_turns;
+    let sentence_streaming = config.tts.sentence_streaming;
+    let prewarm_enabled = config.llm.prewarm_on_listening;
+    let keep_alive_idle = config.llm.keep_alive_idle.clone();
+    let keep_alive_live = config.llm.keep_alive_live.clone();
+    let unload_on_live_exit = config.llm.unload_on_live_exit;
+    let live_idle_timeout =
+        std::time::Duration::from_secs(config.live_mode.idle_timeout_secs as u64);
+    let barge_in_enabled = config.live_mode.barge_in_enabled;
 
     let ingestion_worker = tokio::spawn(async move {
         let mut resampler = stream_info.and_then(|cfg| {
@@ -336,6 +539,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut accumulator = SpeechAccumulator::default();
         let session_id = "daemon_session_active";
         let mut last_state = State::Idle;
+        let mut listening_since = Instant::now();
+        let mut saw_speech_in_turn = false;
 
         loop {
             audio_notify.notified().await;
@@ -367,11 +572,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     locked.state()
                 };
 
-                // Reset VAD and accumulator cleanly on every transition into Listening
                 if last_state != State::Listening && current_state == State::Listening {
                     accumulator.clear();
                     vad_chunk_buffer.clear();
                     vad_detector.reset();
+                    listening_since = Instant::now();
+                    saw_speech_in_turn = false;
                 }
                 last_state = current_state;
 
@@ -386,36 +592,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 wake_phrase, confidence
                             );
                             let mut locked = fsm_ingest.lock().await;
-                            let _ = locked.dispatch(Event::WakeWordDetected);
-                            accumulator.clear();
-                            vad_chunk_buffer.clear();
-                            vad_detector.reset();
-                            last_state = State::Listening;
+                            if locked.dispatch(Event::WakeWordDetected).is_ok() {
+                                spawn_prewarm(
+                                    Arc::clone(&llm_ingest),
+                                    prewarm_enabled,
+                                    &live_ingest,
+                                    &keep_alive_idle,
+                                    &keep_alive_live,
+                                );
+                                accumulator.clear();
+                                vad_chunk_buffer.clear();
+                                vad_detector.reset();
+                                listening_since = Instant::now();
+                                saw_speech_in_turn = false;
+                                last_state = State::Listening;
+                            }
                         }
                     }
                     State::Speaking => {
-                        // Instant Barge-In interruption (<20ms)
-                        if let Some(ref mut detector) = ww_detector
+                        if barge_in_enabled
+                            && let Some(ref mut detector) = ww_detector
                             && let Ok(WakeWordStatus::Detected { confidence }) =
                                 detector.process_frame(&samples_16k)
                         {
                             info!(
-                                "Barge-in wake word detected while Speaking (confidence: {:.2}). Halting playback.",
+                                "Barge-in wake word detected while Speaking (confidence: {:.2}). Halting turn.",
                                 confidence
                             );
-                            let mut cancel_guard = cancel_ingest.lock().await;
-                            if let Some(token) = cancel_guard.take() {
-                                token.cancel();
-                            }
+                            cancel_active_turn(&cancel_ingest).await;
                             let mut locked = fsm_ingest.lock().await;
-                            let _ = locked.dispatch(Event::WakeWordDetected);
-                            accumulator.clear();
-                            vad_chunk_buffer.clear();
-                            vad_detector.reset();
-                            last_state = State::Listening;
+                            if locked.dispatch(Event::WakeWordDetected).is_ok() {
+                                accumulator.clear();
+                                vad_chunk_buffer.clear();
+                                vad_detector.reset();
+                                listening_since = Instant::now();
+                                saw_speech_in_turn = false;
+                                last_state = State::Listening;
+                            }
                         }
                     }
                     State::Listening => {
+                        // In Live mode, auto-exit cleanly back to Idle + 0 MB VRAM after idle timeout
+                        if live_ingest.load(Ordering::SeqCst)
+                            && !saw_speech_in_turn
+                            && listening_since.elapsed() >= live_idle_timeout
+                        {
+                            info!(
+                                "Live mode idle timeout reached ({:?}); returning to Idle and unloading VRAM.",
+                                live_idle_timeout
+                            );
+                            live_ingest.store(false, Ordering::SeqCst);
+                            llm_ingest.set_keep_alive(&keep_alive_idle);
+                            let mut locked = fsm_ingest.lock().await;
+                            let _ = locked.dispatch(Event::Timeout);
+                            last_state = State::Idle;
+                            spawn_unload(Arc::clone(&llm_ingest), unload_on_live_exit);
+                            break;
+                        }
+
                         vad_chunk_buffer.extend_from_slice(&samples_16k);
                         accumulator.push_samples(&samples_16k);
 
@@ -425,17 +659,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             vad_chunk_buffer.drain(..VAD_CHUNK_SIZE);
 
                             match vad_detector.process_chunk(&chunk) {
+                                Ok(VadStatus::Speech { .. }) => {
+                                    saw_speech_in_turn = true;
+                                }
                                 Ok(VadStatus::Silence {
                                     speech_ended: true, ..
                                 }) => {
+                                    let speech_samples = accumulator.flush();
+                                    if !saw_speech_in_turn {
+                                        // In Live mode, keep listening until live_idle_timeout instead
+                                        // of prematurely exiting at vad.max_listening_secs.
+                                        if live_ingest.load(Ordering::SeqCst)
+                                            && listening_since.elapsed() < live_idle_timeout
+                                        {
+                                            vad_detector.reset();
+                                            continue;
+                                        }
+                                        let was_live = live_ingest.swap(false, Ordering::SeqCst);
+                                        llm_ingest.set_keep_alive(&keep_alive_idle);
+                                        let mut locked = fsm_ingest.lock().await;
+                                        let _ = locked.dispatch(Event::Timeout);
+                                        last_state = State::Idle;
+                                        if was_live {
+                                            spawn_unload(
+                                                Arc::clone(&llm_ingest),
+                                                unload_on_live_exit,
+                                            );
+                                        }
+                                        break;
+                                    }
+
                                     info!(
                                         "Speech boundary detected. Flushing speech buffer ({} samples).",
-                                        accumulator.len()
+                                        speech_samples.len()
                                     );
-                                    let speech_samples = accumulator.flush();
                                     let mut locked = fsm_ingest.lock().await;
-                                    let _ = locked.dispatch(Event::SpeechEnd);
+                                    if locked.dispatch(Event::SpeechEnd).is_err() {
+                                        break;
+                                    }
+                                    drop(locked);
                                     last_state = State::Thinking;
+
+                                    // Create per-turn CancellationToken cancelling STT + LLM + TTS + playback
+                                    let turn_cancel = CancellationToken::new();
+                                    {
+                                        let mut guard = cancel_ingest.lock().await;
+                                        if let Some(prev) = guard.replace(turn_cancel.clone()) {
+                                            prev.cancel();
+                                        }
+                                    }
 
                                     let fsm_task = Arc::clone(&fsm_ingest);
                                     let stt_task = Arc::clone(&stt_ingest);
@@ -443,130 +715,168 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mem_task = Arc::clone(&mem_ingest);
                                     let voice_task = Arc::clone(&voice_ingest);
                                     let sink_task = Arc::clone(&sink_ingest);
-                                    let cancel_task = Arc::clone(&cancel_ingest);
+                                    let live_task = Arc::clone(&live_ingest);
+                                    let llm_task = Arc::clone(&llm_ingest);
+                                    let unload_exit = unload_on_live_exit;
+                                    let keep_idle_task = keep_alive_idle.clone();
 
                                     tokio::spawn(async move {
-                                        info!("Transcribing speech buffer via SttEngine...");
-                                        match stt_task.transcribe(&speech_samples) {
-                                            Ok(SttResult::Text(transcript)) => {
-                                                info!("Transcript recognized: '{}'", transcript);
-                                                let _ = mem_task.add_turn(
-                                                    session_id,
-                                                    "user",
-                                                    &transcript,
-                                                );
+                                        let stt_res = tokio::select! {
+                                            _ = turn_cancel.cancelled() => {
+                                                info!("Turn cancelled during STT.");
+                                                return;
+                                            }
+                                            res = stt_task.transcribe(&speech_samples) => res,
+                                        };
 
-                                                let history = mem_task
-                                                    .get_turns(session_id, max_recent_turns)
-                                                    .unwrap_or_default();
-
-                                                match cog_task.process(&history, &transcript).await
-                                                {
-                                                    Ok(response) => {
-                                                        info!(
-                                                            "Cognitive response ready: '{}'. Synthesizing speech...",
-                                                            response
+                                        let transcript = match stt_res {
+                                            Ok(SttResult::Text(text)) => text,
+                                            Ok(SttResult::NoSpeech) => {
+                                                info!("STT detected silence or non-speech.");
+                                                if !turn_cancel.is_cancelled() {
+                                                    let was_live =
+                                                        live_task.swap(false, Ordering::SeqCst);
+                                                    llm_task.set_keep_alive(&keep_idle_task);
+                                                    let mut locked = fsm_task.lock().await;
+                                                    let _ = locked.dispatch(Event::Timeout);
+                                                    if was_live {
+                                                        spawn_unload(
+                                                            Arc::clone(&llm_task),
+                                                            unload_exit,
                                                         );
-                                                        let _ = mem_task.add_turn(
-                                                            session_id,
-                                                            "assistant",
-                                                            &response,
-                                                        );
-
-                                                        match voice_task
-                                                            .synthesize_speech(&response)
-                                                            .await
-                                                        {
-                                                            Ok(audio) => {
-                                                                let mut locked =
-                                                                    fsm_task.lock().await;
-                                                                let _ = locked
-                                                                    .dispatch(Event::ResponseReady);
-
-                                                                let cancel_token =
-                                                                    CancellationToken::new();
-                                                                {
-                                                                    let mut cancel_guard =
-                                                                        cancel_task.lock().await;
-                                                                    *cancel_guard =
-                                                                        Some(cancel_token.clone());
-                                                                }
-
-                                                                let fsm_play =
-                                                                    Arc::clone(&fsm_task);
-                                                                tokio::spawn(async move {
-                                                                    match sink_task
-                                                                        .play(audio, cancel_token)
-                                                                        .await
-                                                                    {
-                                                                        Ok(
-                                                                            PlaybackStatus::Completed,
-                                                                        ) => {
-                                                                            info!(
-                                                                                "Playback completed normally. Emitting PlaybackComplete."
-                                                                            );
-                                                                            let mut locked =
-                                                                                fsm_play
-                                                                                    .lock()
-                                                                                    .await;
-                                                                            let _ = locked.dispatch(
-                                                                                Event::PlaybackComplete,
-                                                                            );
-                                                                        }
-                                                                        Ok(
-                                                                            PlaybackStatus::Cancelled,
-                                                                        ) => {
-                                                                            info!(
-                                                                                "Playback cancelled by barge-in."
-                                                                            );
-                                                                        }
-                                                                        Err(err) => {
-                                                                            error!(
-                                                                                "Playback error: {}. Returning to Idle.",
-                                                                                err
-                                                                            );
-                                                                            let mut locked =
-                                                                                fsm_play
-                                                                                    .lock()
-                                                                                    .await;
-                                                                            let _ = locked.dispatch(
-                                                                                Event::PlaybackComplete,
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                });
-                                                            }
-                                                            Err(e) => {
-                                                                error!(
-                                                                    "Voice synthesis failed: {}. Aborting speech.",
-                                                                    e
-                                                                );
-                                                                let mut locked =
-                                                                    fsm_task.lock().await;
-                                                                let _ =
-                                                                    locked.dispatch(Event::Timeout);
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        error!("Cognitive error: {}", e);
-                                                        let mut locked = fsm_task.lock().await;
-                                                        let _ = locked.dispatch(Event::Timeout);
                                                     }
                                                 }
-                                            }
-                                            Ok(SttResult::NoSpeech) => {
-                                                info!(
-                                                    "STT detected silence or non-speech. Returning to Idle."
-                                                );
-                                                let mut locked = fsm_task.lock().await;
-                                                let _ = locked.dispatch(Event::Timeout);
+                                                return;
                                             }
                                             Err(e) => {
                                                 warn!("STT error: {}", e);
-                                                let mut locked = fsm_task.lock().await;
-                                                let _ = locked.dispatch(Event::Timeout);
+                                                if !turn_cancel.is_cancelled() {
+                                                    let was_live =
+                                                        live_task.swap(false, Ordering::SeqCst);
+                                                    llm_task.set_keep_alive(&keep_idle_task);
+                                                    let mut locked = fsm_task.lock().await;
+                                                    let _ = locked.dispatch(Event::Timeout);
+                                                    if was_live {
+                                                        spawn_unload(
+                                                            Arc::clone(&llm_task),
+                                                            unload_exit,
+                                                        );
+                                                    }
+                                                }
+                                                return;
                                             }
+                                        };
+
+                                        info!("Transcript recognized: '{}'", transcript);
+
+                                        // Load prior history BEFORE inserting current user turn (prevents duplicate prompt)
+                                        let prior_history = mem_task
+                                            .get_turns(session_id, max_recent_turns)
+                                            .unwrap_or_default();
+                                        let _ = mem_task.add_turn(session_id, "user", &transcript);
+
+                                        let was_live_before = live_task.load(Ordering::SeqCst);
+
+                                        // Stream LLM sentences directly into Piper -> CPAL playback
+                                        let (sentence_tx, mut sentence_rx) =
+                                            mpsc::channel::<String>(16);
+                                        let cog_stream = Arc::clone(&cog_task);
+                                        let transcript_owned = transcript.clone();
+                                        let turn_cancel_llm = turn_cancel.clone();
+
+                                        let llm_handle = tokio::spawn(async move {
+                                            tokio::select! {
+                                                _ = turn_cancel_llm.cancelled() => Err(navi::cognitive::CognitiveError::InvalidResponse("cancelled".to_string())),
+                                                res = async {
+                                                    if sentence_streaming {
+                                                        cog_stream.process_streaming(&prior_history, &transcript_owned, sentence_tx).await
+                                                    } else {
+                                                        let full = cog_stream.process(&prior_history, &transcript_owned).await?;
+                                                        let _ = sentence_tx.send(full.clone()).await;
+                                                        Ok(full)
+                                                    }
+                                                } => res,
+                                            }
+                                        });
+
+                                        let mut entered_speaking = false;
+                                        while let Some(sentence) = tokio::select! {
+                                            _ = turn_cancel.cancelled() => None,
+                                            msg = sentence_rx.recv() => msg,
+                                        } {
+                                            if turn_cancel.is_cancelled() {
+                                                break;
+                                            }
+                                            let synth_res = tokio::select! {
+                                                _ = turn_cancel.cancelled() => break,
+                                                res = voice_task.synthesize_speech(&sentence) => res,
+                                            };
+                                            match synth_res {
+                                                Ok(audio) => {
+                                                    if !entered_speaking
+                                                        && !turn_cancel.is_cancelled()
+                                                    {
+                                                        let mut locked = fsm_task.lock().await;
+                                                        let _ =
+                                                            locked.dispatch(Event::ResponseReady);
+                                                        entered_speaking = true;
+                                                    }
+                                                    match sink_task
+                                                        .play(audio, turn_cancel.clone())
+                                                        .await
+                                                    {
+                                                        Ok(PlaybackStatus::Completed) => {}
+                                                        Ok(PlaybackStatus::Cancelled) => {
+                                                            info!("Playback cancelled mid-turn.");
+                                                            break;
+                                                        }
+                                                        Err(err) => {
+                                                            error!("Playback error: {}", err);
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    error!("Voice synthesis failed: {}", err);
+                                                }
+                                            }
+                                        }
+
+                                        let llm_result = llm_handle.await.ok();
+                                        if let Some(Ok(full_reply)) = llm_result
+                                            && !turn_cancel.is_cancelled()
+                                        {
+                                            let _ = mem_task.add_turn(
+                                                session_id,
+                                                "assistant",
+                                                &full_reply,
+                                            );
+                                        }
+
+                                        if turn_cancel.is_cancelled() {
+                                            return;
+                                        }
+
+                                        let is_live_now = live_task.load(Ordering::SeqCst);
+                                        if was_live_before && !is_live_now {
+                                            llm_task.set_keep_alive(&keep_idle_task);
+                                            spawn_unload(Arc::clone(&llm_task), unload_exit);
+                                        }
+
+                                        let mut locked = fsm_task.lock().await;
+                                        if entered_speaking {
+                                            if is_live_now {
+                                                let _ = locked.dispatch(Event::ContinueListening);
+                                            } else {
+                                                let _ = locked.dispatch(Event::PlaybackComplete);
+                                            }
+                                        } else {
+                                            if is_live_now {
+                                                live_task.store(false, Ordering::SeqCst);
+                                                llm_task.set_keep_alive(&keep_idle_task);
+                                                spawn_unload(Arc::clone(&llm_task), unload_exit);
+                                            }
+                                            let _ = locked.dispatch(Event::Timeout);
                                         }
                                     });
 
@@ -591,6 +901,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    cancel_active_turn(&active_turn_cancel).await;
     let _ = ipc_server.stop().await;
     let _ = source.stop();
     ingestion_worker.abort();
