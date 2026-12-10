@@ -2,6 +2,7 @@ use navi::audio::buffer::AudioRingBuffer;
 use navi::audio::source::{AudioSource, CpalAudioSource};
 use navi::cognitive::OllamaLlmClient;
 use navi::cognitive::engine::CognitiveEngine;
+use navi::config::NaviConfig;
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
 use navi::desktop::niri::CliNiriClient;
@@ -48,8 +49,17 @@ fn u8_to_state(val: u8) -> State {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
+    let (config, config_source) = NaviConfig::load_or_default()?;
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.daemon.log_level));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+
     info!("Starting Navi Voice Companion Daemon...");
+    match config_source {
+        Some(ref path) => info!("Loaded configuration from '{}'", path.display()),
+        None => info!("No config file found; using default Navi configuration"),
+    }
 
     // Initialize deterministic state machine
     let (fsm, mut state_rx) = DaemonFsm::new(32);
@@ -68,12 +78,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Initialize 1-second circular audio buffer (16,000 samples @ 16 kHz)
-    let buffer = AudioRingBuffer::new(16_000);
+    // Initialize circular audio buffer from config (samples = sample_rate_hz * ring_buffer_secs)
+    let buffer_capacity = (config.audio.sample_rate_hz as usize)
+        .saturating_mul(config.audio.ring_buffer_secs as usize);
+    let buffer = AudioRingBuffer::new(buffer_capacity);
     let mut rx = buffer.rx;
 
-    // Initialize CPAL audio source from default device
-    let mut source = CpalAudioSource::new(None);
+    // Initialize CPAL audio source from configured or default device
+    let mut source = CpalAudioSource::new(config.audio.input_device.clone());
     match source.start(buffer.tx) {
         Ok(()) => info!("Audio capture pipeline started successfully"),
         Err(err) => warn!(
@@ -92,11 +104,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Desktop automation & TerminalDisambiguator initialized");
 
     // Cognitive Subsystem components
+    if let Some(parent) = config.memory.sqlite_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let sqlite_path_str = config.memory.sqlite_path.to_string_lossy();
     let memory_store = Arc::new(
-        SqliteMemoryStore::new("memory.db")
+        SqliteMemoryStore::new(&sqlite_path_str)
             .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
     );
-    let stt_engine = Arc::new(WhisperHttpSttEngine::new("http://127.0.0.1:8089/inference"));
+    let stt_endpoint = config
+        .stt
+        .http_endpoint
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:8089/inference");
+    let stt_engine = Arc::new(WhisperHttpSttEngine::new(stt_endpoint));
     let mut tool_registry = MockToolRegistry::new();
 
     // Register live disambiguator command execution into tool registry
@@ -122,23 +145,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let tool_registry = Arc::new(tool_registry);
-    let llm_client = OllamaLlmClient::new("http://127.0.0.1:11434", "qwen2.5:3b");
+    let llm_client = OllamaLlmClient::new(&config.llm.base_url, &config.llm.model);
     let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
 
     // Voice Synthesis & Playback Subsystem
-    let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/home/edward".to_string());
-    let piper_model = format!(
-        "{}/.local/share/navi/models/es_ES-davefx-medium.onnx",
-        home_dir
+    let tts_engine = Arc::new(
+        PiperTtsEngine::new(config.tts.model_path.to_string_lossy())
+            .with_bin(config.tts.piper_bin.to_string_lossy()),
     );
-    let tts_engine = Arc::new(PiperTtsEngine::new(piper_model));
     let rvc_converter = Arc::new(MockVoiceConverter::new());
     let voice_engine = Arc::new(VoiceSynthesisEngine::new(tts_engine, rvc_converter));
-    let audio_sink = Arc::new(CpalAudioSink::new());
+    let audio_sink = Arc::new(match config.audio.output_device {
+        Some(ref dev) if !dev.trim().is_empty() => CpalAudioSink::with_device(dev),
+        _ => CpalAudioSink::new(),
+    });
     let current_playback_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
     // Phase 6: Unix Domain Socket IPC Server & Inbound Command Handler
-    let ipc_server = Arc::new(UnixIpcServer::with_default_path());
+    let ipc_server = Arc::new(match config.daemon.socket_path {
+        Some(ref path) => UnixIpcServer::new(path.clone()),
+        None => UnixIpcServer::with_default_path(),
+    });
     let (ipc_cmd_tx, mut ipc_cmd_rx) = mpsc::channel::<IpcCommand>(32);
 
     let fsm_cmd = Arc::clone(&fsm);
@@ -202,11 +229,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sink_ingest = Arc::clone(&audio_sink);
     let cancel_ingest = Arc::clone(&current_playback_cancel);
 
+    let wake_threshold = config.wakeword.threshold;
+    let wake_phrase = config.wakeword.phrase.clone();
+    let vad_silence_ms = config.vad.silence_timeout_ms;
+    let max_recent_turns = config.memory.max_recent_turns;
+
     let ingestion_worker = tokio::spawn(async move {
         let mut sample_batch = [0.0f32; 160];
         let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE);
-        let mut ww_detector = MockWakeWordDetector::new(0.60);
-        let mut vad_detector = EnergyVadDetector::new(0.015, 700);
+        let mut ww_detector = MockWakeWordDetector::new(wake_threshold);
+        let mut vad_detector = EnergyVadDetector::new(0.015, vad_silence_ms);
         let mut accumulator = SpeechAccumulator::default();
         let session_id = "daemon_session_active";
 
@@ -224,8 +256,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ww_detector.process_frame(&sample_batch[..read])
                         {
                             info!(
-                                "Wake word 'Oye Navi' detected (confidence: {:.2})",
-                                confidence
+                                "Wake word '{}' detected (confidence: {:.2})",
+                                wake_phrase, confidence
                             );
                             let mut locked = fsm_ingest.lock().await;
                             let _ = locked.dispatch(Event::WakeWordDetected);
@@ -295,7 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 );
 
                                                 let history = mem_task
-                                                    .get_turns(session_id, 10)
+                                                    .get_turns(session_id, max_recent_turns)
                                                     .unwrap_or_default();
 
                                                 match cog_task.process(&history, &transcript).await
