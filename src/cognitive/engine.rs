@@ -4,10 +4,9 @@ use crate::tools::traits::{ToolRegistry, ToolSecurity};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const KASANE_TETO_SYSTEM_PROMPT: &str = "\
-Eres Kasane Teto (重音テト), una quimera de 31 años y asistente de voz en español para Arch Linux, Niri y Kitty. \
-Eres enérgica, alegre y un poco presumida pero muy eficiente. \
-Responde en español de forma concisa y directa (máximo 2 oraciones) adecuada para síntesis de voz.";
+pub const DEFAULT_NAVI_SYSTEM_PROMPT: &str = "\
+Eres Navi, un asistente y compañero de voz en español para Nobara Linux, Niri y Kitty. \
+Responde de forma clara, natural y concisa (máximo 2 oraciones salvo que se pida detalle), adecuada para síntesis de voz.";
 
 pub const MAX_TOOL_RECURSION: usize = 5;
 
@@ -29,8 +28,8 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
     ) -> Result<String, CognitiveError> {
         let mut messages = Vec::with_capacity(history.len() + 3);
 
-        // REQ-COG-001: Persona prompt injection
-        messages.push(ChatMessage::system(KASANE_TETO_SYSTEM_PROMPT));
+        // REQ-COG-001: Base companion prompt injection
+        messages.push(ChatMessage::system(DEFAULT_NAVI_SYSTEM_PROMPT));
 
         // Multi-turn context
         messages.extend_from_slice(history);
@@ -155,7 +154,7 @@ mod tests {
         let tools = MockToolRegistry::new();
         let engine = CognitiveEngine::new(mock_llm, tools);
 
-        let reply = engine.process(&[], "Hola Teto").await.unwrap();
+        let reply = engine.process(&[], "Hola Navi").await.unwrap();
         assert_eq!(reply, "¡Por supuesto!");
     }
 

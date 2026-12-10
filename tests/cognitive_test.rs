@@ -1,14 +1,14 @@
-use teto_assistant::cognitive::MockLlmClient;
-use teto_assistant::cognitive::engine::CognitiveEngine;
-use teto_assistant::cognitive::traits::{ChatMessage, ToolCall};
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
-use teto_assistant::memory::sqlite::SqliteMemoryStore;
-use teto_assistant::memory::traits::MemoryStore;
-use teto_assistant::stt::MockSttEngine;
-use teto_assistant::stt::traits::{SttEngine, SttResult};
-use teto_assistant::tools::registry::MockToolRegistry;
-use teto_assistant::tools::traits::{ToolRegistry, ToolSecurity};
+use navi::cognitive::MockLlmClient;
+use navi::cognitive::engine::CognitiveEngine;
+use navi::cognitive::traits::{ChatMessage, ToolCall};
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
+use navi::memory::sqlite::SqliteMemoryStore;
+use navi::memory::traits::MemoryStore;
+use navi::stt::MockSttEngine;
+use navi::stt::traits::{SttEngine, SttResult};
+use navi::tools::registry::MockToolRegistry;
+use navi::tools::traits::{ToolRegistry, ToolSecurity};
 
 #[tokio::test]
 async fn test_e2e_voice_query_and_reply() {
@@ -16,7 +16,7 @@ async fn test_e2e_voice_query_and_reply() {
     fsm.dispatch(Event::WakeWordDetected).unwrap(); // Idle -> Listening
     fsm.dispatch(Event::SpeechEnd).unwrap(); // Listening -> Thinking
 
-    let stt = MockSttEngine::with_default_text("Hola Teto");
+    let stt = MockSttEngine::with_default_text("Hola Navi");
     let speech_audio = vec![0.5f32; 16000];
     let stt_res = stt.transcribe(&speech_audio).unwrap();
 

@@ -1,26 +1,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use teto_assistant::audio::buffer::AudioRingBuffer;
-use teto_assistant::audio::source::{AudioSource, CpalAudioSource};
-use teto_assistant::cognitive::OllamaLlmClient;
-use teto_assistant::cognitive::engine::CognitiveEngine;
-use teto_assistant::desktop::disambiguate::TerminalDisambiguator;
-use teto_assistant::desktop::kitty::CliKittyClient;
-use teto_assistant::desktop::niri::CliNiriClient;
-use teto_assistant::detector::accumulator::SpeechAccumulator;
-use teto_assistant::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
-use teto_assistant::detector::vad::{EnergyVadDetector, VAD_CHUNK_SIZE};
-use teto_assistant::detector::wakeword::MockWakeWordDetector;
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
-use teto_assistant::ipc::{IpcCommand, UnixIpcServer};
-use teto_assistant::memory::sqlite::SqliteMemoryStore;
-use teto_assistant::memory::traits::MemoryStore;
-use teto_assistant::playback::{AudioSink, CpalAudioSink, PlaybackStatus};
-use teto_assistant::stt::WhisperHttpSttEngine;
-use teto_assistant::stt::traits::{SttEngine, SttResult};
-use teto_assistant::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
-use teto_assistant::tools::registry::MockToolRegistry;
+use navi::audio::buffer::AudioRingBuffer;
+use navi::audio::source::{AudioSource, CpalAudioSource};
+use navi::cognitive::OllamaLlmClient;
+use navi::cognitive::engine::CognitiveEngine;
+use navi::desktop::disambiguate::TerminalDisambiguator;
+use navi::desktop::kitty::CliKittyClient;
+use navi::desktop::niri::CliNiriClient;
+use navi::detector::accumulator::SpeechAccumulator;
+use navi::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
+use navi::detector::vad::{EnergyVadDetector, VAD_CHUNK_SIZE};
+use navi::detector::wakeword::MockWakeWordDetector;
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
+use navi::ipc::{IpcCommand, UnixIpcServer};
+use navi::memory::sqlite::SqliteMemoryStore;
+use navi::memory::traits::MemoryStore;
+use navi::playback::{AudioSink, CpalAudioSink, PlaybackStatus};
+use navi::stt::WhisperHttpSttEngine;
+use navi::stt::traits::{SttEngine, SttResult};
+use navi::synthesis::{MockVoiceConverter, PiperTtsEngine, VoiceSynthesisEngine};
+use navi::tools::registry::MockToolRegistry;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -49,7 +49,7 @@ fn u8_to_state(val: u8) -> State {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
-    info!("Starting Kasane Teto Voice Assistant Daemon (KTV-Daemon)...");
+    info!("Starting Navi Voice Companion Daemon...");
 
     // Initialize deterministic state machine
     let (fsm, mut state_rx) = DaemonFsm::new(32);
@@ -102,8 +102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Register live disambiguator command execution into tool registry
     let dis_clone = Arc::clone(&disambiguator);
     tool_registry.register_tool(
-        teto_assistant::tools::desktop::execute_terminal_command_schema(),
-        teto_assistant::tools::traits::ToolSecurity::Safe,
+        navi::tools::desktop::execute_terminal_command_schema(),
+        navi::tools::traits::ToolSecurity::Safe,
         move |args| {
             let dis = Arc::clone(&dis_clone);
             let args_str = args.to_string();
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Voice Synthesis & Playback Subsystem
     let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/home/edward".to_string());
     let piper_model = format!(
-        "{}/.local/share/teto-assistant/models/es_ES-davefx-medium.onnx",
+        "{}/.local/share/navi/models/es_ES-davefx-medium.onnx",
         home_dir
     );
     let tts_engine = Arc::new(PiperTtsEngine::new(piper_model));
@@ -224,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ww_detector.process_frame(&sample_batch[..read])
                         {
                             info!(
-                                "Wake word 'Oye Teto' detected (confidence: {:.2})",
+                                "Wake word 'Oye Navi' detected (confidence: {:.2})",
                                 confidence
                             );
                             let mut locked = fsm_ingest.lock().await;
@@ -402,13 +402,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            info!("Shutdown signal received. Terminating KTV-Daemon...");
+            info!("Shutdown signal received. Terminating Navi daemon...");
         }
     }
 
     let _ = ipc_server.stop().await;
     let _ = source.stop();
     ingestion_worker.abort();
-    info!("KTV-Daemon shut down cleanly.");
+    info!("Navi daemon shut down cleanly.");
     Ok(())
 }

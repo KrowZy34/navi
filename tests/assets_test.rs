@@ -15,8 +15,8 @@ fn test_dms_plugin_manifest() {
 
     assert_eq!(
         json["id"].as_str(),
-        Some("org.teto.assistant.widget"),
-        "Plugin ID must match 'org.teto.assistant.widget'"
+        Some("naviAssistant"),
+        "Plugin ID must match 'naviAssistant'"
     );
     assert!(
         json["name"].is_string(),
@@ -28,8 +28,8 @@ fn test_dms_plugin_manifest() {
     );
     assert_eq!(
         json["entry"].as_str(),
-        Some("TetoWidget.qml"),
-        "Plugin entry point must be 'TetoWidget.qml'"
+        Some("NaviWidget.qml"),
+        "Plugin entry point must be 'NaviWidget.qml'"
     );
     assert_eq!(
         json["type"].as_str(),
@@ -39,14 +39,14 @@ fn test_dms_plugin_manifest() {
 }
 
 #[test]
-fn test_dms_teto_widget_qml() {
-    let widget_path = Path::new("assets/dms/TetoWidget.qml");
-    assert!(widget_path.exists(), "assets/dms/TetoWidget.qml must exist");
+fn test_dms_navi_widget_qml() {
+    let widget_path = Path::new("assets/dms/NaviWidget.qml");
+    assert!(widget_path.exists(), "assets/dms/NaviWidget.qml must exist");
 
-    let content = fs::read_to_string(widget_path).expect("Failed to read TetoWidget.qml");
+    let content = fs::read_to_string(widget_path).expect("Failed to read NaviWidget.qml");
     assert!(
         !content.trim().is_empty(),
-        "TetoWidget.qml must not be empty"
+        "NaviWidget.qml must not be empty"
     );
 
     // Verify all mandatory visual states from REQ-DW-001 are present
@@ -54,59 +54,59 @@ fn test_dms_teto_widget_qml() {
         content.contains("\"idle\"")
             || content.contains("state: \"idle\"")
             || content.contains("idle"),
-        "TetoWidget.qml must define 'idle' state"
+        "NaviWidget.qml must define 'idle' state"
     );
     assert!(
         content.contains("listening"),
-        "TetoWidget.qml must define 'listening' state"
+        "NaviWidget.qml must define 'listening' state"
     );
     assert!(
         content.contains("thinking"),
-        "TetoWidget.qml must define 'thinking' state"
+        "NaviWidget.qml must define 'thinking' state"
     );
     assert!(
         content.contains("speaking"),
-        "TetoWidget.qml must define 'speaking' state"
+        "NaviWidget.qml must define 'speaking' state"
     );
     assert!(
         content.contains("confirming"),
-        "TetoWidget.qml must define 'confirming' state"
+        "NaviWidget.qml must define 'confirming' state"
     );
     assert!(
         content.contains("offline"),
-        "TetoWidget.qml must define 'offline' state"
+        "NaviWidget.qml must define 'offline' state"
     );
 
     // Verify socket commands from REQ-DW-002 are referenced
     assert!(
         content.contains("trigger_wake"),
-        "TetoWidget.qml must support sending 'trigger_wake'"
+        "NaviWidget.qml must support sending 'trigger_wake'"
     );
     assert!(
         content.contains("cancel"),
-        "TetoWidget.qml must support sending 'cancel'"
+        "NaviWidget.qml must support sending 'cancel'"
     );
     assert!(
         content.contains("confirm"),
-        "TetoWidget.qml must support sending 'confirm'"
+        "NaviWidget.qml must support sending 'confirm'"
     );
 
     // Verify socket connection reference (REQ-DW-003)
     assert!(
-        content.contains("teto.sock"),
-        "TetoWidget.qml must reference 'teto.sock'"
+        content.contains("navi.sock"),
+        "NaviWidget.qml must reference 'navi.sock'"
     );
 }
 
 #[test]
 fn test_systemd_service_unit() {
-    let unit_path = Path::new("assets/systemd/ktv-daemon.service");
+    let unit_path = Path::new("assets/systemd/navi-daemon.service");
     assert!(
         unit_path.exists(),
-        "assets/systemd/ktv-daemon.service must exist"
+        "assets/systemd/navi-daemon.service must exist"
     );
 
-    let content = fs::read_to_string(unit_path).expect("Failed to read ktv-daemon.service");
+    let content = fs::read_to_string(unit_path).expect("Failed to read navi-daemon.service");
 
     assert!(content.contains("[Unit]"), "Must contain [Unit] section");
     assert!(

@@ -1,10 +1,10 @@
 {
-  "id": "org.teto.assistant.widget",
-  "name": "Kasane Teto Assistant Status Widget",
-  "version": "0.1.0",
-  "description": "Desktop status widget for Kasane Teto Voice Assistant Daemon (KTV-Daemon)",
-  "author": "Edward & Kasane Teto Project",
-  "entry": "TetoWidget.qml",
+  "id": "naviAssistant",
+  "name": "Navi Voice Companion Widget",
+  "version": "0.2.0",
+  "description": "Desktop status and confirmation widget for Navi Voice Companion Daemon",
+  "author": "Edward",
+  "entry": "NaviWidget.qml",
   "type": "dankbar-widget",
   "permissions": [
     "local-socket"

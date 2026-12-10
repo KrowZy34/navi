@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
-use teto_assistant::playback::{AudioSink, MockAudioSink, PlaybackStatus};
-use teto_assistant::synthesis::{
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
+use navi::playback::{AudioSink, MockAudioSink, PlaybackStatus};
+use navi::synthesis::{
     MockTtsEngine, MockVoiceConverter, SynthesisError, VoiceSynthesisEngine,
 };
 use tokio_util::sync::CancellationToken;

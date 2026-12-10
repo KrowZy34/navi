@@ -61,7 +61,7 @@ impl SttEngine for MockSttEngine {
         } else if let Some(ref text) = self.default_text {
             Ok(SttResult::Text(text.trim().to_string()))
         } else {
-            Ok(SttResult::Text("Hola Teto".to_string()))
+            Ok(SttResult::Text("Hola Navi".to_string()))
         }
     }
 }
@@ -186,10 +186,10 @@ mod tests {
 
     #[test]
     fn test_mock_stt_transcribe_spanish_speech() {
-        let mock = MockSttEngine::with_default_text("  ¡Hola Teto!  ");
+        let mock = MockSttEngine::with_default_text("  ¡Hola Navi!  ");
         let audio = vec![0.5f32; 16000]; // 1s speech audio
         let result = mock.transcribe(&audio).unwrap();
-        assert_eq!(result, SttResult::Text("¡Hola Teto!".to_string()));
+        assert_eq!(result, SttResult::Text("¡Hola Navi!".to_string()));
         assert_eq!(mock.calls(), 1);
     }
 

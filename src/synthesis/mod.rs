@@ -19,7 +19,7 @@ mod tests {
         let rvc = Arc::new(MockVoiceConverter::new());
         let engine = VoiceSynthesisEngine::new(tts, rvc);
 
-        let audio = engine.synthesize_speech("¡Hola, soy Teto!").await.unwrap();
+        let audio = engine.synthesize_speech("¡Hola, soy Navi!").await.unwrap();
         assert!(!audio.is_empty());
         assert_eq!(audio.sample_rate, 22050);
     }

@@ -162,7 +162,7 @@ mod tests {
         let store = SqliteMemoryStore::in_memory().unwrap();
         let session = "test_session_1";
 
-        let turn1 = store.add_turn(session, "user", "Hola Teto").unwrap();
+        let turn1 = store.add_turn(session, "user", "Hola Navi").unwrap();
         assert!(turn1 > 0);
         let turn2 = store
             .add_turn(session, "assistant", "¡Hola! ¿Qué tal?")
@@ -171,7 +171,7 @@ mod tests {
 
         let turns = store.get_turns(session, 10).unwrap();
         assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0], ChatMessage::user("Hola Teto"));
+        assert_eq!(turns[0], ChatMessage::user("Hola Navi"));
         assert_eq!(turns[1], ChatMessage::assistant("¡Hola! ¿Qué tal?"));
     }
 

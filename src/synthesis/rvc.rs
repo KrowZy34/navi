@@ -97,7 +97,7 @@ impl VoiceConverter for MockVoiceConverter {
             return queue.remove(0);
         }
 
-        // Simulate Kasane Teto VCV timbre shift by applying harmonic coloring
+        // Simulate voice timbre shift by applying harmonic coloring
         let mut converted_samples = Vec::with_capacity(input.samples.len());
         for (i, &s) in input.samples.iter().enumerate() {
             let harmonic = ((i as f32 * 0.05).sin()) * 0.08;

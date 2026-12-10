@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
-use teto_assistant::ipc::{IpcCommand, IpcEvent, IpcResponse, IpcServer, UnixIpcServer};
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
+use navi::ipc::{IpcCommand, IpcEvent, IpcResponse, IpcServer, UnixIpcServer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast, mpsc};

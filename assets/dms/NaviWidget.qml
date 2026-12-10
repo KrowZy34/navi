@@ -10,15 +10,15 @@ import qs.Modules.Plugins
 
 PluginComponent {
     id: root
-    pluginId: "tetoAssistant"
+    pluginId: "naviAssistant"
     pluginService: PluginService
 
     property string assistantState: "idle"
     property bool isConnected: false
 
-    // Color palette matching Kasane Teto persona
-    readonly property color colorTetoPink: "#e84393"
-    readonly property color colorTetoRed: "#d63031"
+    // Color palette for Navi desktop companion
+    readonly property color colorNaviAccent: "#00b894"
+    readonly property color colorNaviAlert: "#d63031"
     readonly property color colorListeningBlue: "#0984e3"
     readonly property color colorThinkingPurple: "#6c5ce7"
     readonly property color colorSpeakingTeal: "#00cec9"
@@ -28,7 +28,7 @@ PluginComponent {
     // Real-time socket stream reader
     Process {
         id: socketListener
-        command: ["socat", "-", "UNIX-CONNECT:/run/user/1000/teto.sock"]
+        command: ["sh", "-c", "exec /usr/bin/socat - UNIX-CONNECT:\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/navi.sock\""]
         running: true
 
         stdout: SplitParser {
@@ -78,7 +78,7 @@ PluginComponent {
     }
 
     function sendCommand(cmd) {
-        cmdProcess.command = ["sh", "-c", "echo '{\"command\":\"" + cmd + "\"}' | /usr/bin/socat - UNIX-CONNECT:/run/user/1000/teto.sock"];
+        cmdProcess.command = ["sh", "-c", "printf '{\"command\":\"%s\"}\\n' \"$1\" | /usr/bin/socat - UNIX-CONNECT:\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/navi.sock\"", "--", cmd];
         cmdProcess.running = true;
     }
 
@@ -107,7 +107,7 @@ PluginComponent {
                         case "thinking": return Qt.rgba(108/255, 92/255, 231/255, 0.25);
                         case "speaking": return Qt.rgba(0/255, 206/255, 201/255, 0.25);
                         case "confirming": return Qt.rgba(225/255, 112/255, 85/255, 0.35);
-                        default: return root.isConnected ? Qt.rgba(232/255, 67/255, 147/255, 0.15) : Qt.rgba(99/255, 110/255, 114/255, 0.15);
+                        default: return root.isConnected ? Qt.rgba(0/255, 184/255, 148/255, 0.15) : Qt.rgba(99/255, 110/255, 114/255, 0.15);
                     }
                 }
                 border.color: {
@@ -116,7 +116,7 @@ PluginComponent {
                         case "thinking": return root.colorThinkingPurple;
                         case "speaking": return root.colorSpeakingTeal;
                         case "confirming": return root.colorConfirmingAmber;
-                        default: return root.isConnected ? root.colorTetoPink : "transparent";
+                        default: return root.isConnected ? root.colorNaviAccent : "transparent";
                     }
                 }
                 border.width: root.assistantState !== "idle" && root.assistantState !== "offline" ? 1.5 : 0
@@ -146,7 +146,7 @@ PluginComponent {
                                 case "thinking": return root.colorThinkingPurple;
                                 case "speaking": return root.colorSpeakingTeal;
                                 case "confirming": return root.colorConfirmingAmber;
-                                default: return root.isConnected ? root.colorTetoPink : root.colorOfflineGray;
+                                default: return root.isConnected ? root.colorNaviAccent : root.colorOfflineGray;
                             }
                         }
                         anchors.verticalCenter: parent.verticalCenter
@@ -159,7 +159,7 @@ PluginComponent {
                                 case "thinking": return "Pensando...";
                                 case "speaking": return "Hablando";
                                 case "confirming": return "¿Confirmar?";
-                                default: return root.isConnected ? "Teto" : "Teto (Off)";
+                                default: return root.isConnected ? "Navi" : "Navi (Off)";
                             }
                         }
                         font.pixelSize: Theme.fontSizeSmall

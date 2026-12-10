@@ -1,8 +1,8 @@
 use ringbuf::traits::{Consumer, Observer};
-use teto_assistant::audio::buffer::AudioRingBuffer;
-use teto_assistant::audio::error::AudioCaptureError;
-use teto_assistant::audio::resampler::Resampler;
-use teto_assistant::audio::source::{AudioSource, MockAudioSource};
+use navi::audio::buffer::AudioRingBuffer;
+use navi::audio::error::AudioCaptureError;
+use navi::audio::resampler::Resampler;
+use navi::audio::source::{AudioSource, MockAudioSource};
 
 #[test]
 fn test_48k_stereo_downmix_and_resample() {

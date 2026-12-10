@@ -1,9 +1,9 @@
-use teto_assistant::detector::accumulator::SpeechAccumulator;
-use teto_assistant::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
-use teto_assistant::detector::vad::MockVadDetector;
-use teto_assistant::detector::wakeword::MockWakeWordDetector;
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
+use navi::detector::accumulator::SpeechAccumulator;
+use navi::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
+use navi::detector::vad::MockVadDetector;
+use navi::detector::wakeword::MockWakeWordDetector;
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
 
 #[test]
 fn test_wake_word_triggers_listening_transition() {

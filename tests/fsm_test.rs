@@ -1,6 +1,6 @@
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::error::FsmError;
-use teto_assistant::fsm::state::{Event, State};
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::error::FsmError;
+use navi::fsm::state::{Event, State};
 
 #[tokio::test]
 async fn test_fsm_full_voice_query_cycle() {

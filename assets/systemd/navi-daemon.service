@@ -1,12 +1,12 @@
 [Unit]
-Description=Kasane Teto Voice Assistant Daemon (KTV-Daemon)
-Documentation=https://github.com/edward/teto-assistant
+Description=Navi Voice Companion Daemon
+Documentation=https://github.com/edward/navi
 PartOf=graphical-session.target
 After=graphical-session.target sound.target pipewire.service wireplumber.service
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/teto-assistant
+ExecStart=%h/.cargo/bin/navi
 Restart=on-failure
 RestartSec=3s
 Environment="RUST_LOG=info"

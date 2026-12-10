@@ -127,7 +127,7 @@ mod tests {
             },
             NiriWindow {
                 id: 20,
-                title: Some("teto-assistant — nvim".to_string()),
+                title: Some("navi — nvim".to_string()),
                 app_id: Some("kitty".to_string()),
                 workspace_id: Some(2),
                 is_focused: false,
@@ -140,7 +140,7 @@ mod tests {
 
         // Context matches window 20
         let target = disambiguator
-            .resolve_target(Some("teto-assistant"))
+            .resolve_target(Some("navi"))
             .await
             .unwrap();
         assert_eq!(target, 20);

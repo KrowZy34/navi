@@ -17,14 +17,14 @@ unsafe extern "C" {
 
 pub fn resolve_default_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("teto.sock")
+        PathBuf::from(runtime_dir).join("navi.sock")
     } else {
         let uid = unsafe { getuid() };
-        let run_user = PathBuf::from(format!("/run/user/{}/teto.sock", uid));
+        let run_user = PathBuf::from(format!("/run/user/{}/navi.sock", uid));
         if run_user.parent().map(|p| p.exists()).unwrap_or(false) {
             run_user
         } else {
-            PathBuf::from("/tmp/teto.sock")
+            PathBuf::from("/tmp/navi.sock")
         }
     }
 }
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn test_resolve_default_socket_path() {
         let path = resolve_default_socket_path();
-        assert!(path.to_str().unwrap().contains("teto.sock"));
+        assert!(path.to_str().unwrap().contains("navi.sock"));
     }
 
     #[tokio::test]
@@ -421,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn test_unix_ipc_server_lifecycle_and_stale_cleanup() {
         let tmp_socket =
-            std::env::temp_dir().join(format!("test_teto_{}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("test_navi_{}.sock", std::process::id()));
         // Create dummy pre-existing file to test stale cleanup
         std::fs::write(&tmp_socket, b"stale").unwrap();
         assert!(tmp_socket.exists());

@@ -67,7 +67,7 @@ impl<T: TtsEngine, V: VoiceConverter> VoiceSynthesisEngine<T, V> {
         }
     }
 
-    /// Converts response text into Spanish speech with Kasane Teto timbre, falling back to base TTS if RVC fails.
+    /// Converts response text into Spanish speech, optionally passing through a voice converter with graceful fallback.
     pub async fn synthesize_speech(&self, text: &str) -> Result<AudioBuffer, SynthesisError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -77,7 +77,7 @@ impl<T: TtsEngine, V: VoiceConverter> VoiceSynthesisEngine<T, V> {
         // 1. Base Piper Spanish TTS synthesis (~50ms)
         let base_audio = self.tts.synthesize(trimmed).await?;
 
-        // 2. Timbre conversion via Kasane Teto RVC (~100ms on GPU) with graceful fallback
+        // 2. Optional voice timbre conversion with graceful fallback to base TTS
         match self.rvc.convert(&base_audio).await {
             Ok(converted) => Ok(converted),
             Err(err) => {

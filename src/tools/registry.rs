@@ -108,7 +108,7 @@ impl MockToolRegistry {
         registry.register_tool_sync(get_focused_window_schema(), ToolSecurity::Safe, |_| {
             Ok(serde_json::json!({
                 "id": 10,
-                "title": "teto-assistant",
+                "title": "navi",
                 "app_id": "kitty",
                 "workspace_id": 1,
                 "is_focused": true
@@ -121,7 +121,7 @@ impl MockToolRegistry {
             Ok(serde_json::json!([
                 {
                     "id": 10,
-                    "title": "teto-assistant",
+                    "title": "navi",
                     "app_id": "kitty",
                     "workspace_id": 1,
                     "is_focused": true

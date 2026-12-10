@@ -1,13 +1,13 @@
 use std::sync::Arc;
-use teto_assistant::desktop::disambiguate::TerminalDisambiguator;
-use teto_assistant::desktop::kitty::MockKittyClient;
-use teto_assistant::desktop::models::NiriWindow;
-use teto_assistant::desktop::niri::MockNiriClient;
-use teto_assistant::fsm::engine::DaemonFsm;
-use teto_assistant::fsm::state::{Event, State};
-use teto_assistant::tools::desktop::DesktopToolHandler;
-use teto_assistant::tools::registry::MockToolRegistry;
-use teto_assistant::tools::traits::{ToolRegistry, ToolSecurity};
+use navi::desktop::disambiguate::TerminalDisambiguator;
+use navi::desktop::kitty::MockKittyClient;
+use navi::desktop::models::NiriWindow;
+use navi::desktop::niri::MockNiriClient;
+use navi::fsm::engine::DaemonFsm;
+use navi::fsm::state::{Event, State};
+use navi::tools::desktop::DesktopToolHandler;
+use navi::tools::registry::MockToolRegistry;
+use navi::tools::traits::{ToolRegistry, ToolSecurity};
 
 #[allow(clippy::type_complexity)]
 fn create_test_desktop() -> (
@@ -26,7 +26,7 @@ fn create_test_desktop() -> (
         },
         NiriWindow {
             id: 20,
-            title: Some("teto-assistant — nvim".to_string()),
+            title: Some("navi — nvim".to_string()),
             app_id: Some("kitty".to_string()),
             workspace_id: Some(2),
             is_focused: false,
@@ -118,7 +118,7 @@ async fn test_privileged_terminal_command_rejection() {
     fsm.dispatch(Event::SpeechEnd).unwrap();
     assert_eq!(fsm.state(), State::Thinking);
 
-    let cmd = "rm -rf /home/user/teto";
+    let cmd = "rm -rf /home/user/navi";
     let args = serde_json::json!({ "command": cmd }).to_string();
 
     let sec = registry.classify("execute_terminal_command", &args);
@@ -148,7 +148,7 @@ async fn test_window_inspection_tools() {
     // List windows
     let list = handler.list_windows().await.unwrap();
     assert!(list.contains("dotfiles — zsh"));
-    assert!(list.contains("teto-assistant — nvim"));
+    assert!(list.contains("navi — nvim"));
     assert!(list.contains("firefox"));
 
     // Switch workspace
@@ -180,7 +180,7 @@ async fn test_three_tier_disambiguation_end_to_end() {
         },
         NiriWindow {
             id: 202,
-            title: Some("teto-assistant — nvim".to_string()),
+            title: Some("navi — nvim".to_string()),
             app_id: Some("kitty".to_string()),
             workspace_id: Some(2),
             is_focused: false,
@@ -189,7 +189,7 @@ async fn test_three_tier_disambiguation_end_to_end() {
     let niri2 = Arc::new(MockNiriClient::with_windows(windows_unfocused));
     let dis2 = TerminalDisambiguator::new(niri2, Arc::clone(&kitty));
 
-    let id_context = dis2.resolve_target(Some("teto-assistant")).await.unwrap();
+    let id_context = dis2.resolve_target(Some("navi")).await.unwrap();
     assert_eq!(id_context, 202);
 
     // 3. Tier 3: Lowest workspace tie-breaker

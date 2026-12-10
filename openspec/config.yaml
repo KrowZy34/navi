@@ -2,9 +2,11 @@ schema: spec-driven
 
 context: |
   Tech stack: Rust (2024 edition), Tokio runtime, Cargo package manager
-  Architecture: Always-on local voice assistant daemon (KTV-Daemon)
-  Components: PipeWire I/O (cpal/rodio), ONNX Runtime (openWakeWord/Silero VAD), Whisper STT, Qwen 2.5 3B LLM, Piper+RVC TTS
-  Integration: Niri IPC, Kitty Remote Control, Unix Domain Socket for DankMaterialShell widget
+  Target OS: Nobara Linux 44 (Fedora 44 base, Niri 26.04 Wayland, DankMaterialShell)
+  Architecture: Low-footprint voice companion daemon (Navi) with 0 MB idle VRAM
+  Components: PipeWire I/O (cpal + echo-cancel), ONNX Runtime (openWakeWord "Oye Navi" + Silero VAD), whisper.cpp CPU STT, Ollama local LLM (qwen3:4b + on-demand qwen3-vl:2b, predictive pre-warming, future hybrid cloud fallback), Piper CPU TTS (pluggable VoiceConverter hook for future RVC)
+  Memory & Personality: Dedicated Obsidian vault (~/NaviVault) + SQLite FTS5 index + dynamic evolving PromptProvider
+  Integration: Niri 26.04 IPC, Kitty Remote Control (ls/get-text/send-text), Neovim RPC, Unix Domain Socket (navi.sock) for DMS widget & confirmation popover
   Testing & Quality: Cargo test, Clippy, rustfmt, Strict TDD enabled
 
 testing:

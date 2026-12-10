@@ -166,7 +166,7 @@ mod tests {
         let windows = vec![
             NiriWindow {
                 id: 10,
-                title: Some("teto-term".to_string()),
+                title: Some("navi-term".to_string()),
                 app_id: Some("kitty".to_string()),
                 workspace_id: Some(1),
                 is_focused: true,
@@ -200,7 +200,7 @@ mod tests {
     async fn test_get_focused_window() {
         let handler = setup_handler();
         let res = handler.get_focused_window().await.unwrap();
-        assert!(res.contains("teto-term"));
+        assert!(res.contains("navi-term"));
         assert!(res.contains("kitty"));
     }
 
@@ -208,7 +208,7 @@ mod tests {
     async fn test_list_windows() {
         let handler = setup_handler();
         let res = handler.list_windows().await.unwrap();
-        assert!(res.contains("teto-term"));
+        assert!(res.contains("navi-term"));
         assert!(res.contains("Browser"));
     }
 

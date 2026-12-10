@@ -125,7 +125,7 @@ mod tests {
     #[tokio::test]
     async fn test_mock_tts_synthesize_success() {
         let engine = MockTtsEngine::new();
-        let audio = engine.synthesize("¡Hola, soy Teto!").await.unwrap();
+        let audio = engine.synthesize("¡Hola, soy Navi!").await.unwrap();
         assert!(!audio.is_empty());
         assert_eq!(audio.sample_rate, 22050);
         assert_eq!(audio.channels, 1);

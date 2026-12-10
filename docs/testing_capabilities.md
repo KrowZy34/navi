@@ -1,4 +1,4 @@
-# Testing Capabilities — teto-assistant
+# Testing Capabilities — navi
 
 **Strict TDD Mode**: enabled
 **Detected**: 2026-09-25
