@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cognitive;
+pub mod config;
 pub mod desktop;
 pub mod detector;
 pub mod fsm;

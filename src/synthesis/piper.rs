@@ -16,6 +16,11 @@ impl PiperTtsEngine {
             sample_rate: 22050,
         }
     }
+
+    pub fn with_bin(mut self, piper_bin: impl Into<String>) -> Self {
+        self.piper_bin = piper_bin.into();
+        self
+    }
 }
 
 impl TtsEngine for PiperTtsEngine {
