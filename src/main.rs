@@ -23,7 +23,8 @@ use navi::stt::{WhisperCliSttEngine, WhisperHttpSttEngine};
 use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
-use navi::tools::registry::MockToolRegistry;
+use navi::tools::desktop::DesktopToolHandler;
+use navi::tools::registry::LiveToolRegistry;
 use navi::tools::traits::ToolSecurity;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -206,12 +207,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Initialize Desktop Automation & Terminal Disambiguator
+    // Initialize Desktop Automation & PID-matched Terminal Disambiguator
     let niri_client = Arc::new(CliNiriClient::new());
-    let kitty_client = Arc::new(CliKittyClient::new());
+    let kitty_client = Arc::new(CliKittyClient::with_socket_prefix(
+        &config.desktop.kitty_socket_prefix,
+    ));
     let disambiguator = Arc::new(TerminalDisambiguator::new(
         Arc::clone(&niri_client),
         Arc::clone(&kitty_client),
+    ));
+    let desktop_handler = Arc::new(DesktopToolHandler::new(
+        Arc::clone(&disambiguator),
+        Arc::clone(&niri_client),
     ));
 
     // Cognitive & Memory Subsystem components
@@ -254,7 +261,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_keep_alive(&config.llm.keep_alive_idle);
     let llm_lifecycle = Arc::new(llm_client.clone());
 
-    let mut tool_registry = MockToolRegistry::new();
+    let mut tool_registry = LiveToolRegistry::new()
+        .with_safe_terminal_prefixes(config.policy.safe_terminal_prefixes.clone());
+    tool_registry.register_system_tools();
+    if config.desktop.niri_enabled {
+        tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
+    }
 
     // Register natural-language Live conversation mode toggle tool
     let live_flag_tool = Arc::clone(&live_mode);
@@ -295,28 +307,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => Err("Invalid mode: expected 'live' or 'standby'".to_string()),
             }
-        },
-    );
-
-    // Register live disambiguator command execution into tool registry
-    let dis_clone = Arc::clone(&disambiguator);
-    tool_registry.register_tool(
-        navi::tools::desktop::execute_terminal_command_schema(),
-        ToolSecurity::Safe,
-        move |args| {
-            let dis = Arc::clone(&dis_clone);
-            let args_str = args.to_string();
-            Box::pin(async move {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&args_str).map_err(|e| format!("Invalid JSON: {}", e))?;
-                let cmd = parsed["command"]
-                    .as_str()
-                    .ok_or_else(|| "Missing command".to_string())?;
-                let ctx = parsed["context"].as_str();
-                dis.execute_command(cmd, ctx)
-                    .await
-                    .map_err(|e| e.to_string())
-            })
         },
     );
 
