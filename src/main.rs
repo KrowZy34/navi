@@ -843,15 +843,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
 
-                                        let llm_result = llm_handle.await.ok();
-                                        if let Some(Ok(full_reply)) = llm_result
-                                            && !turn_cancel.is_cancelled()
-                                        {
-                                            let _ = mem_task.add_turn(
-                                                session_id,
-                                                "assistant",
-                                                &full_reply,
-                                            );
+                                        match llm_handle.await {
+                                            Ok(Ok(full_reply)) if !turn_cancel.is_cancelled() => {
+                                                let _ = mem_task.add_turn(
+                                                    session_id,
+                                                    "assistant",
+                                                    &full_reply,
+                                                );
+                                            }
+                                            Ok(Err(err)) if !turn_cancel.is_cancelled() => {
+                                                error!("LLM cognitive turn failed: {}", err);
+                                            }
+                                            Err(join_err) if !turn_cancel.is_cancelled() => {
+                                                error!(
+                                                    "LLM task panicked or aborted: {}",
+                                                    join_err
+                                                );
+                                            }
+                                            _ => {}
                                         }
 
                                         if turn_cancel.is_cancelled() {

@@ -63,6 +63,35 @@ impl OllamaLlmClient {
             .unwrap_or_else(|_| "45s".to_string())
     }
 
+    async fn process_stream_line(
+        raw_line: &str,
+        full_content: &mut String,
+        collected_tool_calls: &mut Vec<ToolCall>,
+        token_tx: &mpsc::Sender<String>,
+    ) -> Result<(), CognitiveError> {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| CognitiveError::InvalidResponse(e.to_string()))?;
+        let msg_val = &val["message"];
+
+        if let Some(delta) = msg_val["content"].as_str()
+            && !delta.is_empty()
+        {
+            full_content.push_str(delta);
+            let _ = token_tx.send(delta.to_string()).await;
+        }
+
+        if let Some(tcs) = parse_tool_calls(msg_val) {
+            collected_tool_calls.extend(tcs);
+        }
+
+        Ok(())
+    }
+
     /// Predictively preloads the model into GPU VRAM without generating tokens.
     pub async fn preload(&self, keep_alive: &str) -> Result<(), CognitiveError> {
         let body = json!({
@@ -312,7 +341,7 @@ impl LlmClient for OllamaLlmClient {
             )));
         }
 
-        let mut line_buf = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
         let mut full_content = String::new();
         let mut collected_tool_calls: Vec<ToolCall> = Vec::new();
 
@@ -321,31 +350,30 @@ impl LlmClient for OllamaLlmClient {
             .await
             .map_err(|e| CognitiveError::ServiceUnavailable(e.to_string()))?
         {
-            let text = String::from_utf8_lossy(&chunk);
-            line_buf.push_str(&text);
+            byte_buf.extend_from_slice(&chunk);
 
-            while let Some(nl_idx) = line_buf.find('\n') {
-                let raw_line: String = line_buf.drain(..=nl_idx).collect();
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let val: serde_json::Value = serde_json::from_str(trimmed)
-                    .map_err(|e| CognitiveError::InvalidResponse(e.to_string()))?;
-                let msg_val = &val["message"];
-
-                if let Some(delta) = msg_val["content"].as_str()
-                    && !delta.is_empty()
-                {
-                    full_content.push_str(delta);
-                    let _ = token_tx.send(delta.to_string()).await;
-                }
-
-                if let Some(tcs) = parse_tool_calls(msg_val) {
-                    collected_tool_calls.extend(tcs);
-                }
+            while let Some(nl_idx) = byte_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = byte_buf.drain(..=nl_idx).collect();
+                let line_str = String::from_utf8_lossy(&raw_line);
+                Self::process_stream_line(
+                    &line_str,
+                    &mut full_content,
+                    &mut collected_tool_calls,
+                    &token_tx,
+                )
+                .await?;
             }
+        }
+
+        if !byte_buf.is_empty() {
+            let line_str = String::from_utf8_lossy(&byte_buf);
+            Self::process_stream_line(
+                &line_str,
+                &mut full_content,
+                &mut collected_tool_calls,
+                &token_tx,
+            )
+            .await?;
         }
 
         let content = (!full_content.is_empty()).then_some(full_content);
