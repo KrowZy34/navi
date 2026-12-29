@@ -1,9 +1,14 @@
+use crate::fsm::engine::DaemonFsm;
+use crate::fsm::state::{Event, State};
+use crate::ipc::protocol::IpcEvent;
 use crate::tools::traits::ToolSecurity;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -63,6 +68,7 @@ pub struct PendingConfirmation {
     pub target: String,
     pub risk: RiskLevel,
     pub reason: String,
+    pub allowlist_eligible: bool,
     pub ttl_secs: u64,
     pub expires_at: Instant,
 }
@@ -84,6 +90,7 @@ impl PendingConfirmation {
             target: decision.target.clone(),
             risk: decision.risk,
             reason: decision.reason.clone(),
+            allowlist_eligible: decision.allowlist_eligible,
             ttl_secs: ttl,
             expires_at: Instant::now() + Duration::from_secs(ttl),
         }
@@ -114,6 +121,227 @@ pub trait ConfirmationGate: Send + Sync {
         &self,
         pending: PendingConfirmation,
     ) -> Pin<Box<dyn Future<Output = ConfirmationOutcome> + Send + '_>>;
+}
+
+struct ActiveConfirmation {
+    pending: PendingConfirmation,
+    responder: oneshot::Sender<ConfirmationOutcome>,
+}
+
+/// Thread-safe broker matching IPC clicks and voice replies to the single active `PendingConfirmation`.
+#[derive(Default)]
+pub struct ConfirmationBroker {
+    active: Mutex<Option<ActiveConfirmation>>,
+}
+
+impl ConfirmationBroker {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+
+    /// Registers a new pending confirmation, failing closed any previous dangling request.
+    pub fn register(&self, pending: PendingConfirmation) -> oneshot::Receiver<ConfirmationOutcome> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(prev) = guard.replace(ActiveConfirmation {
+                pending,
+                responder: tx,
+            })
+        {
+            let _ = prev.responder.send(ConfirmationOutcome::Rejected {
+                reason: "superseded_by_new_request".to_string(),
+            });
+        }
+        rx
+    }
+
+    /// Resolves the active pending confirmation from an IPC command (optionally scoped to `action_id`).
+    pub fn resolve_ipc(&self, action_id: Option<&str>, approved: bool, source: &str) -> bool {
+        let Ok(mut guard) = self.active.lock() else {
+            return false;
+        };
+        let matches = guard.as_ref().is_some_and(|a| {
+            action_id.is_none() || action_id == Some(a.pending.action_id.as_str())
+        });
+        if !matches {
+            return false;
+        }
+        if let Some(active) = guard.take() {
+            let outcome = if approved {
+                ConfirmationOutcome::Approved {
+                    source: source.to_string(),
+                }
+            } else {
+                ConfirmationOutcome::Rejected {
+                    reason: format!("{source}_rejected"),
+                }
+            };
+            let _ = active.responder.send(outcome);
+            return true;
+        }
+        false
+    }
+
+    /// Resolves the active confirmation from a spoken reply; ambiguous speech fails closed to rejection.
+    pub fn resolve_voice(&self, transcript: &str) -> ConfirmationVerdict {
+        let verdict = classify_voice_confirmation(transcript);
+        let Ok(mut guard) = self.active.lock() else {
+            return ConfirmationVerdict::Ambiguous;
+        };
+        if let Some(active) = guard.take() {
+            let outcome = match verdict {
+                ConfirmationVerdict::Approved => ConfirmationOutcome::Approved {
+                    source: "voice".to_string(),
+                },
+                ConfirmationVerdict::Rejected => ConfirmationOutcome::Rejected {
+                    reason: "voice_rejected".to_string(),
+                },
+                ConfirmationVerdict::Ambiguous => ConfirmationOutcome::Rejected {
+                    reason: "voice_ambiguous_fail_closed".to_string(),
+                },
+            };
+            let _ = active.responder.send(outcome);
+        }
+        verdict
+    }
+
+    /// Clears any active confirmation if it still matches `action_id` (used on TTL expiration).
+    pub fn expire(&self, action_id: &str) {
+        if let Ok(mut guard) = self.active.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|a| a.pending.action_id == action_id)
+        {
+            let _ = guard.take();
+        }
+    }
+
+    /// Cancels any active confirmation immediately (e.g., IPC Cancel or daemon shutdown).
+    pub fn cancel_active(&self, reason: &str) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(active) = guard.take()
+        {
+            let _ = active.responder.send(ConfirmationOutcome::Rejected {
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    pub fn active_pending(&self) -> Option<PendingConfirmation> {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.pending.clone()))
+    }
+}
+
+/// Production `ConfirmationGate` driving `DaemonFsm::Confirming`, IPC broadcasts, and TTL timeout.
+pub struct FsmConfirmationGate {
+    fsm: Arc<AsyncMutex<DaemonFsm>>,
+    broker: Arc<ConfirmationBroker>,
+    ipc_emit: Option<Arc<dyn Fn(IpcEvent) + Send + Sync>>,
+}
+
+impl FsmConfirmationGate {
+    pub fn new(
+        fsm: Arc<AsyncMutex<DaemonFsm>>,
+        broker: Arc<ConfirmationBroker>,
+        ipc_emit: Option<Arc<dyn Fn(IpcEvent) + Send + Sync>>,
+    ) -> Self {
+        Self {
+            fsm,
+            broker,
+            ipc_emit,
+        }
+    }
+
+    fn emit(&self, event: IpcEvent) {
+        if let Some(ref emitter) = self.ipc_emit {
+            emitter(event);
+        }
+    }
+}
+
+impl ConfirmationGate for FsmConfirmationGate {
+    fn request_confirmation(
+        &self,
+        pending: PendingConfirmation,
+    ) -> Pin<Box<dyn Future<Output = ConfirmationOutcome> + Send + '_>> {
+        Box::pin(async move {
+            let action_id = pending.action_id.clone();
+            let ttl = Duration::from_secs(pending.ttl_secs.max(1));
+
+            // 1. Transition FSM Thinking -> Confirming (fail-closed if invalid state)
+            {
+                let mut locked = self.fsm.lock().await;
+                if locked
+                    .dispatch(Event::ConfirmationRequired {
+                        command: pending.command.clone(),
+                        target: pending.target.clone(),
+                    })
+                    .is_err()
+                {
+                    return ConfirmationOutcome::Rejected {
+                        reason: "fsm_not_in_thinking_state".to_string(),
+                    };
+                }
+            }
+
+            // 2. Register pending request and broadcast structured payload to DMS clients
+            let rx = self.broker.register(pending.clone());
+            self.emit(IpcEvent::ConfirmationRequested {
+                action_id: pending.action_id.clone(),
+                tool: pending.tool.clone(),
+                command: pending.command.clone(),
+                target: pending.target.clone(),
+                risk: pending.risk.as_str().to_string(),
+                reason: pending.reason.clone(),
+                ttl_secs: pending.ttl_secs,
+                allowlist_eligible: pending.allowlist_eligible,
+            });
+
+            // 3. Await IPC / voice confirmation with strict fail-closed TTL timeout
+            let outcome = match tokio::time::timeout(ttl, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => ConfirmationOutcome::Rejected {
+                    reason: "confirmation_channel_closed".to_string(),
+                },
+                Err(_) => {
+                    self.broker.expire(&action_id);
+                    ConfirmationOutcome::TimedOut
+                }
+            };
+
+            // 4. Transition FSM out of Confirming and notify DMS clients of resolution
+            let (approved, reason) = match &outcome {
+                ConfirmationOutcome::Approved { source } => (true, source.clone()),
+                ConfirmationOutcome::Rejected { reason } => (false, reason.clone()),
+                ConfirmationOutcome::TimedOut => (false, "timeout".to_string()),
+            };
+
+            {
+                let mut locked = self.fsm.lock().await;
+                if locked.state() == State::Confirming {
+                    let ev = match &outcome {
+                        ConfirmationOutcome::Approved { .. } => Event::Confirmed,
+                        ConfirmationOutcome::Rejected { .. } => Event::Rejected,
+                        ConfirmationOutcome::TimedOut => Event::Timeout,
+                    };
+                    let _ = locked.dispatch(ev);
+                }
+            }
+
+            self.emit(IpcEvent::ConfirmationResolved {
+                action_id,
+                approved,
+                reason,
+            });
+
+            outcome
+        })
+    }
 }
 
 /// Verdict produced when parsing spoken user replies while in `State::Confirming`.
