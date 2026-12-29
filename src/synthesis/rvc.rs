@@ -3,6 +3,42 @@ use crate::synthesis::traits::{AudioBuffer, VoiceConverter};
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub const DEFAULT_RVC_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const MAX_RVC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Validates an optional `[tts].rvc_endpoint` URL (`http://` or `https://` with non-empty host).
+pub fn validate_rvc_endpoint(raw: &str) -> Result<String, SynthesisError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SynthesisError::ConversionFailed(
+            "RVC endpoint URL must not be empty".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(SynthesisError::ConversionFailed(
+            "RVC endpoint URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            SynthesisError::ConversionFailed(
+                "RVC endpoint URL must start with http:// or https://".to_string(),
+            )
+        })?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') || host.contains('@') {
+        return Err(SynthesisError::ConversionFailed(
+            "RVC endpoint URL must specify a valid host".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Pass-through zero-VRAM voice converter returning base Piper TTS audio unmodified.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopVoiceConverter;
@@ -28,18 +64,35 @@ pub struct RvcConverter {
 impl RvcConverter {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
-            endpoint: endpoint.into(),
-            timeout: Duration::from_millis(250),
+            endpoint: endpoint.into().trim().to_string(),
+            timeout: DEFAULT_RVC_TIMEOUT,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_millis(250))
+                .timeout(DEFAULT_RVC_TIMEOUT)
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        let safe_timeout = timeout.max(Duration::from_millis(50));
+        self.timeout = safe_timeout;
+        self.client = reqwest::Client::builder()
+            .timeout(safe_timeout)
+            .build()
+            .unwrap_or_default();
+        self
     }
 }
 
 impl VoiceConverter for RvcConverter {
     async fn convert(&self, input: &AudioBuffer) -> Result<AudioBuffer, SynthesisError> {
+        let endpoint = validate_rvc_endpoint(&self.endpoint)?;
+        if input.samples.is_empty() {
+            return Err(SynthesisError::ConversionFailed(
+                "Cannot convert empty audio buffer".to_string(),
+            ));
+        }
+
         let mut pcm16 = Vec::with_capacity(input.samples.len() * 2);
         for &s in &input.samples {
             let clamped = s.clamp(-1.0, 1.0);
@@ -49,8 +102,10 @@ impl VoiceConverter for RvcConverter {
 
         let resp = self
             .client
-            .post(&self.endpoint)
+            .post(&endpoint)
             .header("Content-Type", "application/octet-stream")
+            .header("X-Audio-Sample-Rate", input.sample_rate.to_string())
+            .header("X-Audio-Channels", input.channels.to_string())
             .body(pcm16)
             .send()
             .await
@@ -63,10 +118,57 @@ impl VoiceConverter for RvcConverter {
             )));
         }
 
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_RVC_RESPONSE_BYTES
+        {
+            return Err(SynthesisError::ConversionFailed(format!(
+                "RVC response exceeded maximum size ({len} bytes)"
+            )));
+        }
+
+        let out_rate = resp
+            .headers()
+            .get("x-audio-sample-rate")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&r| (8_000..=192_000).contains(&r))
+            .unwrap_or(input.sample_rate);
+        let out_channels = resp
+            .headers()
+            .get("x-audio-channels")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&c| (1..=2).contains(&c))
+            .unwrap_or(input.channels);
+
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| SynthesisError::ConversionFailed(e.to_string()))?;
+
+        if bytes.is_empty() {
+            return Err(SynthesisError::ConversionFailed(
+                "RVC endpoint returned empty audio payload".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_RVC_RESPONSE_BYTES {
+            return Err(SynthesisError::ConversionFailed(format!(
+                "RVC response exceeded maximum size ({} bytes)",
+                bytes.len()
+            )));
+        }
+        if !bytes.len().is_multiple_of(2) {
+            return Err(SynthesisError::ConversionFailed(format!(
+                "RVC endpoint returned odd-length truncated PCM16 payload ({} bytes)",
+                bytes.len()
+            )));
+        }
+        let sample_count = bytes.len() / 2;
+        if !sample_count.is_multiple_of(out_channels as usize) {
+            return Err(SynthesisError::ConversionFailed(format!(
+                "RVC endpoint returned misaligned PCM16 frame count ({sample_count} samples for {out_channels} channels)"
+            )));
+        }
 
         let mut samples = Vec::with_capacity(bytes.len() / 2);
         let (chunks, _) = bytes.as_chunks::<2>();
@@ -75,7 +177,7 @@ impl VoiceConverter for RvcConverter {
             samples.push(s16 as f32 / 32768.0);
         }
 
-        Ok(AudioBuffer::new(samples, input.sample_rate, input.channels))
+        Ok(AudioBuffer::new(samples, out_rate, out_channels))
     }
 }
 

@@ -2,12 +2,15 @@ use navi::audio::buffer::AudioRingBuffer;
 use navi::audio::resampler::Resampler;
 use navi::audio::source::{AudioSource, CpalAudioSource, recommended_chunk_size};
 use navi::cognitive::OllamaLlmClient;
+use navi::cognitive::cloud::{
+    ActiveLlmClient, HybridLlmClient, HybridVisionClient, OpenAiCompatLlmClient,
+};
 use navi::cognitive::consolidator::SessionConsolidator;
 use navi::cognitive::engine::CognitiveEngine;
 use navi::cognitive::prompt::{PromptBudget, PromptProvider, VaultPromptProvider};
 use navi::cognitive::traits::ToolDefinition;
 use navi::cognitive::vision::OllamaVisionClient;
-use navi::config::{NaviConfig, SttBackend};
+use navi::config::{LlmProvider, NaviConfig, SttBackend};
 use navi::desktop::atspi::BusctlAtspiClient;
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
@@ -30,6 +33,7 @@ use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
 use navi::tools::atspi::AtspiToolHandler;
+use navi::tools::audio::{CliMusicRecognizer, MusicToolHandler};
 use navi::tools::desktop::DesktopToolHandler;
 use navi::tools::memory::MemoryToolHandler;
 use navi::tools::neovim::NeovimToolHandler;
@@ -122,7 +126,7 @@ async fn cancel_active_turn(slot: &Arc<Mutex<Option<CancellationToken>>>) {
 }
 
 fn spawn_prewarm(
-    llm: Arc<OllamaLlmClient>,
+    llm: Arc<ActiveLlmClient>,
     prewarm_enabled: bool,
     live_mode: &Arc<AtomicBool>,
     keep_alive_idle: &str,
@@ -149,8 +153,8 @@ const DAEMON_SESSION_ID: &str = "daemon_session_active";
 
 #[derive(Clone)]
 struct LiveCloseContext {
-    llm: Arc<OllamaLlmClient>,
-    consolidator: Arc<SessionConsolidator<OllamaLlmClient>>,
+    llm: Arc<ActiveLlmClient>,
+    consolidator: Arc<SessionConsolidator<ActiveLlmClient>>,
     fsm: Arc<Mutex<DaemonFsm>>,
     live_mode: Arc<AtomicBool>,
     session_epoch: Arc<AtomicU64>,
@@ -342,10 +346,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let llm_client = OllamaLlmClient::new(&config.llm.base_url, &config.llm.model)
-        .with_num_ctx(config.llm.num_ctx)
-        .with_temperature(config.llm.temperature)
-        .with_keep_alive(&config.llm.keep_alive_idle);
+    let cloud_fallback_client = match config.llm.cloud_fallback {
+        Some(ref cloud) if cloud.enabled => {
+            match OpenAiCompatLlmClient::new(&cloud.base_url, &cloud.model, &cloud.api_key_env) {
+                Ok(client) => {
+                    let client = client.with_temperature(config.llm.temperature);
+                    let key_ready = client.resolve_api_key().is_ok();
+                    info!(
+                        "OpenAI-compatible cloud fallback enabled (model='{}', api_key_env='{}', key_present={})",
+                        client.model(),
+                        client.api_key_env(),
+                        key_ready
+                    );
+                    Some(client)
+                }
+                Err(err) => {
+                    warn!(
+                        "Could not initialize [llm.cloud_fallback] ({}); staying local-only",
+                        err
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let llm_client = match config.llm.provider {
+        LlmProvider::Ollama => {
+            let local = OllamaLlmClient::new(&config.llm.base_url, &config.llm.model)
+                .with_num_ctx(config.llm.num_ctx)
+                .with_temperature(config.llm.temperature)
+                .with_keep_alive(&config.llm.keep_alive_idle);
+            match cloud_fallback_client.clone() {
+                Some(cloud) => ActiveLlmClient::Hybrid(HybridLlmClient::new(local, Some(cloud))),
+                None => ActiveLlmClient::Ollama(local),
+            }
+        }
+        LlmProvider::OpenaiCompatible => {
+            let key_env = config
+                .llm
+                .cloud_fallback
+                .as_ref()
+                .map(|c| c.api_key_env.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("NAVI_CLOUD_API_KEY");
+            let cloud =
+                OpenAiCompatLlmClient::new(&config.llm.base_url, &config.llm.model, key_env)?
+                    .with_temperature(config.llm.temperature);
+            info!(
+                "Direct OpenAI-compatible LLM provider active (model='{}', api_key_env='{}')",
+                cloud.model(),
+                cloud.api_key_env()
+            );
+            ActiveLlmClient::Cloud(cloud)
+        }
+    };
     let llm_lifecycle = Arc::new(llm_client.clone());
 
     // Unix Domain Socket IPC Server (created early so PolicyEngine confirmation gate can broadcast)
@@ -374,6 +430,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tool_registry = LiveToolRegistry::new().with_policy(policy_engine.clone());
     tool_registry.register_system_tools();
+    let music_handler = Arc::new(MusicToolHandler::new(Arc::new(CliMusicRecognizer::new())));
+    tool_registry.register_audio_tools(music_handler);
     let memory_handler = Arc::new(MemoryToolHandler::new(
         Arc::clone(&navi_vault),
         Arc::clone(&memory_store),
@@ -399,21 +457,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         tool_registry.register_neovim_tools(nvim_handler);
     }
-    if let Some(ref vision_model) = config.llm.vision_model
+    let cloud_for_vision = match &llm_client {
+        ActiveLlmClient::Cloud(c) => Some(c.clone()),
+        _ => cloud_fallback_client.clone(),
+    };
+    if let Some(local_ollama) = llm_lifecycle.local_ollama()
+        && let Some(ref vision_model) = config.llm.vision_model
         && !vision_model.trim().is_empty()
     {
-        let vision_client = Arc::new(
-            OllamaVisionClient::new(&config.llm.base_url, vision_model.trim())
-                .with_primary_llm(Arc::clone(&llm_lifecycle)),
-        );
+        let local_vision = OllamaVisionClient::new(&config.llm.base_url, vision_model.trim())
+            .with_primary_llm(Arc::new(local_ollama));
+        let hybrid_vision = Arc::new(HybridVisionClient::new(
+            local_vision,
+            cloud_for_vision.clone(),
+        ));
         let vision_handler = Arc::new(VisionToolHandler::new(
             Arc::clone(&niri_client),
-            vision_client,
+            hybrid_vision,
         ));
         tool_registry.register_vision_tools(vision_handler);
         info!(
-            "On-demand window vision enabled via '{}' (0 MB idle VRAM)",
-            vision_model.trim()
+            "On-demand window vision enabled via '{}' (0 MB idle VRAM, cloud_escalation={})",
+            vision_model.trim(),
+            cloud_for_vision.is_some()
+        );
+    } else if let Some(cloud_vision) = cloud_for_vision {
+        let vision_handler = Arc::new(VisionToolHandler::new(
+            Arc::clone(&niri_client),
+            Arc::new(cloud_vision),
+        ));
+        tool_registry.register_vision_tools(vision_handler);
+        info!(
+            "On-demand window vision enabled via OpenAI-compatible cloud client (0 MB local VRAM)"
         );
     }
 

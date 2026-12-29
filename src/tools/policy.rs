@@ -573,6 +573,7 @@ impl PolicyEngine {
             | "inspect_ui_accessibility"
             | "inspect_window_visual"
             | "analyze_local_video"
+            | "identify_music"
             | "set_conversation_mode" => PolicyDecision {
                 level: PolicyLevel::Level0ReadOnly,
                 risk: RiskLevel::Low,
