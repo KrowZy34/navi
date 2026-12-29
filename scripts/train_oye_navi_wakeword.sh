@@ -5,13 +5,30 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE_YAML="${SCRIPT_DIR}/oye_navi_training.yaml"
-WORKDIR="${NAVI_WAKEWORD_WORKDIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/navi-wakeword-train}"
+RAW_WORKDIR="${NAVI_WAKEWORD_WORKDIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/navi-wakeword-train}"
 MODEL_DIR="${NAVI_MODEL_DIR:-${HOME}/.local/share/navi/models/wakeword}"
 TARGET_ONNX="${MODEL_DIR}/oye_navi.onnx"
+
+# Compatible generator fork exposing top-level generate_samples.py required by openWakeWord/train.py
+PIPER_GEN_REPO="https://github.com/dscripka/piper-sample-generator.git"
+PIPER_GEN_CHECKPOINT_URL="https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt"
 
 MODE="train"
 INSTALL_SRC=""
 STEPS_OVERRIDE=""
+
+resolve_abs_path() {
+  local p="$1"
+  if [[ "${p}" == /* ]]; then
+    printf '%s\n' "${p}"
+  else
+    printf '%s/%s\n' "$(pwd)" "${p#./}"
+  fi
+}
+
+WORKDIR="$(resolve_abs_path "${RAW_WORKDIR}")"
+MODEL_DIR="$(resolve_abs_path "${MODEL_DIR}")"
+TARGET_ONNX="${MODEL_DIR}/oye_navi.onnx"
 
 usage() {
   cat <<'EOF'
@@ -55,7 +72,7 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       MODE="install-only"
-      INSTALL_SRC="$2"
+      INSTALL_SRC="$(resolve_abs_path "$2")"
       shift 2
       ;;
     -h|--help)
@@ -70,34 +87,79 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+pick_python() {
+  if [[ -x "${WORKDIR}/.venv/bin/python" ]]; then
+    printf '%s\n' "${WORKDIR}/.venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    return 1
+  fi
+}
+
+# Fail closed: require real ONNX signature + float32 [1, 16, 96] inference validation before installing.
 validate_onnx_model() {
   local onnx_path="$1"
   if [[ ! -f "${onnx_path}" || ! -s "${onnx_path}" ]]; then
     echo "Error: ONNX model file is missing or empty: ${onnx_path}" >&2
     return 1
   fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "${onnx_path}" <<'PY'
+
+  local py_bin
+  if ! py_bin="$(pick_python)"; then
+    echo "Error: python3 with onnxruntime and numpy is required to validate ${onnx_path} (fail-closed)" >&2
+    return 1
+  fi
+
+  "${py_bin}" - "${onnx_path}" <<'PY'
+import math
 import sys
+
 path = sys.argv[1]
 try:
+    import numpy as np
     import onnxruntime as ort
-except ImportError:
-    print(f"Note: onnxruntime not installed in python3; skipped tensor shape inspection for {path}")
-    sys.exit(0)
+except ImportError as exc:
+    print(
+        f"Error: cannot validate {path} without onnxruntime and numpy ({exc}). Refusing to install unverified model.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
 inp = sess.get_inputs()[0]
 out = sess.get_outputs()[0]
-print(f"Verified ONNX classifier: input={inp.name}{inp.shape} -> output={out.name}{out.shape}")
-if len(inp.shape) != 3 or (inp.shape[1] not in (16, None)) or (inp.shape[2] not in (96, None)):
+print(f"Inspecting ONNX classifier: input={inp.name}{inp.shape} ({inp.type}) -> output={out.name}{out.shape}")
+
+if inp.type != "tensor(float)":
+    print(f"Error: expected float32 input tensor(float), got {inp.type}", file=sys.stderr)
+    sys.exit(1)
+
+def dim_ok(val, expected):
+    return val == expected or val is None or isinstance(val, str)
+
+if len(inp.shape) != 3 or not (
+    dim_ok(inp.shape[0], 1) and dim_ok(inp.shape[1], 16) and dim_ok(inp.shape[2], 96)
+):
     print(
-        f"Error: expected openWakeWord classifier input shape [batch, 16, 96], got {inp.shape}",
+        f"Error: expected openWakeWord classifier input shape [1|dynamic, 16, 96], got {inp.shape}",
         file=sys.stderr,
     )
     sys.exit(1)
+
+dummy = np.zeros((1, 16, 96), dtype=np.float32)
+outputs = sess.run(None, {inp.name: dummy})
+if not outputs or outputs[0].size < 1:
+    print("Error: ONNX classifier returned empty output for [1, 16, 96] float32 input", file=sys.stderr)
+    sys.exit(1)
+
+score = float(np.asarray(outputs[0]).reshape(-1)[0])
+if not math.isfinite(score):
+    print(f"Error: ONNX classifier returned non-finite score: {score}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Verified ONNX classifier [1, 16, 96] float32 inference (zero-input score={score:.6f})")
 PY
-  fi
 }
 
 install_model() {
@@ -158,28 +220,35 @@ case "${MODE}" in
   dry-run)
     echo "Workspace:     ${WORKDIR}"
     echo "Config:        ${TEMPLATE_YAML}"
+    echo "Generator:     ${PIPER_GEN_REPO}"
     echo "Target ONNX:   ${TARGET_ONNX}"
     if [[ -n "${STEPS_OVERRIDE}" ]]; then
       echo "Steps:         ${STEPS_OVERRIDE}"
     fi
     echo "Pipeline stages:"
-    echo "  1. Prepare Python venv + openWakeWord + piper-sample-generator in ${WORKDIR}"
-    echo "  2. python openwakeword/train.py --training_config oye_navi_training.yaml --generate_clips"
-    echo "  3. python openwakeword/train.py --training_config oye_navi_training.yaml --augment_clips"
-    echo "  4. python openwakeword/train.py --training_config oye_navi_training.yaml --train_model"
-    echo "  5. Validate [1, 16, 96] ONNX signature and install to ${TARGET_ONNX}"
+    echo "  1. Prepare Python venv, dscripka/openWakeWord, dscripka/piper-sample-generator, and training deps"
+    echo "  2. Provision piper-sample-generator checkpoint and openWakeWord feature extractor assets"
+    echo "  3. python openWakeWord/openwakeword/train.py --training_config ${WORKDIR}/oye_navi_training.yaml --generate_clips"
+    echo "  4. python openWakeWord/openwakeword/train.py --training_config ${WORKDIR}/oye_navi_training.yaml --augment_clips"
+    echo "  5. python openWakeWord/openwakeword/train.py --training_config ${WORKDIR}/oye_navi_training.yaml --train_model"
+    echo "  6. Fail-closed [1, 16, 96] float32 ONNX inference validation and install to ${TARGET_ONNX}"
     exit 0
     ;;
 esac
 
 mkdir -p "${WORKDIR}"
+WORKDIR="$(cd "${WORKDIR}" && pwd)"
 cd "${WORKDIR}"
 
 if [[ ! -d "openWakeWord" ]]; then
   git clone --depth 1 https://github.com/dscripka/openWakeWord.git
 fi
 if [[ ! -d "piper-sample-generator" ]]; then
-  git clone --depth 1 https://github.com/rhasspy/piper-sample-generator.git
+  git clone --depth 1 "${PIPER_GEN_REPO}"
+fi
+if [[ ! -f "piper-sample-generator/generate_samples.py" ]]; then
+  echo "Error: piper-sample-generator/generate_samples.py missing; verify compatible fork (${PIPER_GEN_REPO})" >&2
+  exit 1
 fi
 
 if [[ ! -d ".venv" ]]; then
@@ -189,7 +258,31 @@ fi
 source .venv/bin/activate
 
 pip install --upgrade pip
-pip install -e ./openWakeWord onnx onnxruntime torch torchaudio pyyaml tqdm scipy mutagen
+pip install \
+  torch torchaudio torchinfo torchmetrics speechbrain \
+  audiomentations torch-audiomentations acoustics pronouncing datasets \
+  mutagen pyyaml tqdm scipy numpy onnx onnxruntime piper-phonemize
+pip install --no-deps -e ./openWakeWord
+
+# Provision piper-sample-generator TTS checkpoint expected by generate_samples.py
+mkdir -p "${WORKDIR}/piper-sample-generator/models"
+PIPER_CKPT="${WORKDIR}/piper-sample-generator/models/en_US-libritts_r-medium.pt"
+if [[ ! -s "${PIPER_CKPT}" ]]; then
+  echo "Downloading piper-sample-generator checkpoint to ${PIPER_CKPT}..."
+  curl -fL "${PIPER_GEN_CHECKPOINT_URL}" -o "${PIPER_CKPT}"
+fi
+
+# Provision openWakeWord feature extractors into the package resources/models directory
+OWW_RESOURCES="${WORKDIR}/openWakeWord/openwakeword/resources/models"
+mkdir -p "${OWW_RESOURCES}"
+for base in melspectrogram.onnx embedding_model.onnx; do
+  if [[ ! -s "${OWW_RESOURCES}/${base}" && -s "${MODEL_DIR}/${base}" ]]; then
+    cp -f "${MODEL_DIR}/${base}" "${OWW_RESOURCES}/${base}"
+  fi
+done
+if [[ ! -s "${OWW_RESOURCES}/melspectrogram.onnx" || ! -s "${OWW_RESOURCES}/embedding_model.onnx" ]]; then
+  python -c "import openwakeword.utils; openwakeword.utils.download_models()"
+fi
 
 render_config "${WORKDIR}/oye_navi_training.yaml"
 

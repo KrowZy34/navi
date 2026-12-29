@@ -13,10 +13,10 @@ Local training requires ~10 GB of negative background datasets (`ACAV100M`, `Aud
 1. Open the official `dscripka/openWakeWord` automatic training notebook in Google Colab.
 2. Copy the target/negative phrase settings from [`scripts/oye_navi_training.yaml`](../scripts/oye_navi_training.yaml):
    - `model_name`: `oye_navi`
-   - `target_phrase`: `["oye navi", "oye nabi", "o ye na vi"]`
+   - `target_phrase`: `["oye navi", "oye nabi"]` (natural two-word phrasing keeps generated clips under 2 s so openWakeWord exports `[1, 16, 96]`)
    - `custom_negative_phrases`: `["oye davi", "oye mami", "oye papi", "oye nene", "oye javi", "navi", "nave", "nadie", "hola navi", "oiga"]`
-   - `model_type`: `dnn`, `layer_size`: `32`, `target_false_positives_per_hour`: `0.2`
-3. Download the exported `oye_navi.onnx` file and install + validate it with:
+   - `augmentation_batch_size`: `16`, `model_type`: `dnn`, `layer_size`: `32`, `target_false_positives_per_hour`: `0.2`
+3. Download the exported `oye_navi.onnx` file and install + validate it (requires `python3` with `onnxruntime` and `numpy` to verify `[1, 16, 96]` float32 inference before overwriting):
    ```bash
    ./scripts/train_oye_navi_wakeword.sh --install-only ~/Downloads/oye_navi.onnx
    ```

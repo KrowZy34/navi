@@ -5,11 +5,10 @@
 
 model_name: "oye_navi"
 
-# Target wake phrase and Spanish phonetic variants for synthetic Piper generation
+# Target wake phrase and natural Spanish phonetic variant (kept <= 2s so openWakeWord exports [1, 16, 96])
 target_phrase:
   - "oye navi"
   - "oye nabi"
-  - "o ye na vi"
 
 # Adversarial phonetically-similar Spanish phrases to suppress false activations
 custom_negative_phrases:
@@ -29,6 +28,7 @@ custom_negative_phrases:
 n_samples: 25000
 n_samples_val: 2500
 tts_batch_size: 25
+augmentation_batch_size: 16
 augmentation_rounds: 1
 
 # Relative workspace paths populated by scripts/train_oye_navi_wakeword.sh

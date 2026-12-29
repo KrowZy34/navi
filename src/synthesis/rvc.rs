@@ -61,25 +61,27 @@ pub struct RvcConverter {
     client: reqwest::Client,
 }
 
+fn build_rvc_http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
 impl RvcConverter {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into().trim().to_string(),
             timeout: DEFAULT_RVC_TIMEOUT,
-            client: reqwest::Client::builder()
-                .timeout(DEFAULT_RVC_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            client: build_rvc_http_client(DEFAULT_RVC_TIMEOUT),
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         let safe_timeout = timeout.max(Duration::from_millis(50));
         self.timeout = safe_timeout;
-        self.client = reqwest::Client::builder()
-            .timeout(safe_timeout)
-            .build()
-            .unwrap_or_default();
+        self.client = build_rvc_http_client(safe_timeout);
         self
     }
 }

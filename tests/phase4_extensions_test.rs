@@ -155,28 +155,35 @@ async fn test_identify_music_playerctl_fast_path_songrec_fallback_and_policy_lev
         &format!(
             r#"#!/usr/bin/env sh
 touch "{marker}"
-out=""
+# Verify portable raw stdout flags (`-a -`) with no unsupported `-n` option
 for arg in "$@"; do
-  out="$arg"
+  if [ "$arg" = "-n" ] || [ "$arg" = "--sample-count" ]; then
+    echo "unsupported option $arg" >&2
+    exit 2
+  fi
 done
-printf '%s' "$out" > "{wav_log}"
-# Write a 64-byte dummy WAV (> 44 byte header)
-printf 'RIFF\0\0\0\0WAVEfmt 1234567890123456789012345678901234567890123456789012' > "$out"
+# Emit 64 bytes of mono s16le PCM to stdout
+printf '1234567890123456789012345678901234567890123456789012345678901234'
 "#,
-            marker = pw_called_marker.display(),
-            wav_log = captured_wav_log.display()
+            marker = pw_called_marker.display()
         ),
     );
     let fake_songrec = write_exec_script(
         &tmp.0,
         "songrec.sh",
-        r#"#!/usr/bin/env sh
+        &format!(
+            r#"#!/usr/bin/env sh
 if [ "$1" = "audio-file-to-recognized-song" ] && [ -s "$2" ]; then
-  printf '%s\n' '{"matches":[{"id":"1"}],"track":{"title":"City of Tears","subtitle":"Christopher Larkin","genres":{"primary":"Soundtrack"},"sections":[{"type":"SONG","metadata":[{"title":"Album","text":"Hollow Knight OST"},{"title":"Released","text":"2017"}]}]}}'
+  printf '%s' "$2" > "{wav_log}"
+  # Verify Navi generated a valid RIFF/WAVE header before invoking songrec
+  head -c 4 "$2" | grep -q 'RIFF' || exit 3
+  printf '%s\n' '{{"matches":[{{"id":"1"}}],"track":{{"title":"City of Tears","subtitle":"Christopher Larkin","genres":{{"primary":"Soundtrack"}},"sections":[{{"type":"SONG","metadata":[{{"title":"Album","text":"Hollow Knight OST"}},{{"title":"Released","text":"2017"}}]}}]}}}}'
   exit 0
 fi
 exit 1
 "#,
+            wav_log = captured_wav_log.display()
+        ),
     );
 
     let rec_a = Arc::new(CliMusicRecognizer::new().with_bins(
@@ -245,7 +252,10 @@ exit 1
         "Must fail fast when songrec is absent instead of recording 6s of audio"
     );
 
-    // Scenario D: Strict argument validation rejects out-of-range duration_secs or wrong types
+    // Scenario D: Strict argument validation rejects non-object JSON, out-of-range duration_secs, and wrong types
+    assert!(handler_c.identify_music("[]").await.is_err());
+    assert!(handler_c.identify_music("null").await.is_err());
+    assert!(handler_c.identify_music("\"invalid\"").await.is_err());
     assert!(
         handler_c
             .identify_music(r#"{"duration_secs":1}"#)
@@ -339,6 +349,11 @@ async fn test_openai_cloud_fallback_chat_stream_multimodal_and_hybrid_escalation
                 {
                     auths.lock().unwrap().push(auth_line.trim().to_string());
                 }
+                let path = headers
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
                 let req_json: serde_json::Value =
                     serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
                 let is_stream = req_json["stream"].as_bool().unwrap_or(false);
@@ -346,10 +361,33 @@ async fn test_openai_cloud_fallback_chat_stream_multimodal_and_hybrid_escalation
                     .as_array()
                     .is_some_and(|msgs| msgs.iter().any(|m| m["content"].is_array()));
 
-                if is_stream {
+                if path == "/redirect/chat/completions" {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://example.invalid/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/sse-error/chat/completions" {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Parcial \"}}]}\n\n",
+                        "data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/sse-interrupted/chat/completions" {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cut\",\"function\":{\"name\":\"execute_terminal_command\"}}]}}]}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if is_stream {
                     let sse = concat!(
                         "data: {\"choices\":[{\"delta\":{\"content\":\"Hola \"}}]}\n\n",
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"desde la nube.\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"desde la nube.\"},\"finish_reason\":\"stop\"}]}\n\n",
                         "data: [DONE]\n\n"
                     );
                     let resp = format!(
@@ -467,16 +505,68 @@ async fn test_openai_cloud_fallback_chat_stream_multimodal_and_hybrid_escalation
     assert_eq!(vision_reply, "Veo una terminal Kitty abierta en pantalla.");
     assert_eq!(cloud_hits.load(Ordering::SeqCst), 3);
 
-    // Verify Bearer header was read strictly from env var
+    // Verify Bearer header was sent on EVERY cloud request (non-vacuous check!)
+    {
+        let auths = seen_auth.lock().unwrap();
+        assert_eq!(
+            auths.len(),
+            3,
+            "Expected Authorization header on all 3 cloud requests"
+        );
+        assert!(
+            auths
+                .iter()
+                .all(|h| h.eq_ignore_ascii_case(&format!("authorization: bearer {secret}")))
+        );
+    }
+
+    // 6. Redirects (307 HTTPS->HTTP downgrade) are rejected without following Location (both new & with_timeout)
+    let redirect_client = OpenAiCompatLlmClient::new(
+        format!("http://{addr}/redirect"),
+        "gemini-2.5-flash",
+        env_name,
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    let redir_err = redirect_client
+        .chat_complete(&[ChatMessage::user("test")], &[])
+        .await
+        .unwrap_err();
     assert!(
-        seen_auth
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|h| h.eq_ignore_ascii_case(&format!("authorization: bearer {secret}")))
+        redir_err.to_string().contains("307"),
+        "Expected redirect refusal HTTP 307, got {redir_err}"
     );
 
-    // 6. Missing API key env var fails cleanly without leaking or hitting network
+    // 7. Mid-stream SSE error payload returns ServiceUnavailable instead of partial success
+    let sse_err_client = OpenAiCompatLlmClient::new(
+        format!("http://{addr}/sse-error"),
+        "gemini-2.5-flash",
+        env_name,
+    )
+    .unwrap();
+    let (tx_err, _rx_err) = mpsc::channel(8);
+    let sse_err = sse_err_client
+        .chat_stream(&[ChatMessage::user("test")], &[], tx_err)
+        .await
+        .unwrap_err();
+    assert!(matches!(sse_err, CognitiveError::ServiceUnavailable(_)));
+    assert!(sse_err.to_string().contains("rate limit exceeded"));
+
+    // 8. Interrupted SSE stream lacking terminal finish_reason MUST fail instead of fabricating tool args `{}`
+    let sse_cut_client = OpenAiCompatLlmClient::new(
+        format!("http://{addr}/sse-interrupted"),
+        "gemini-2.5-flash",
+        env_name,
+    )
+    .unwrap();
+    let (tx_cut, _rx_cut) = mpsc::channel(8);
+    let sse_cut = sse_cut_client
+        .chat_stream(&[ChatMessage::user("test")], &[], tx_cut)
+        .await
+        .unwrap_err();
+    assert!(matches!(sse_cut, CognitiveError::InvalidResponse(_)));
+
+    // 9. Missing API key env var fails cleanly without leaking or hitting network
     drop(_guard);
     let _cleared = EnvVarGuard::clear(env_name);
     let missing_err = cloud

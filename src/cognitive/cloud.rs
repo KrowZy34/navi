@@ -18,6 +18,16 @@ Do not invent text or UI elements that are not clearly legible.";
 const DEFAULT_CLOUD_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_ERROR_BODY_CHARS: usize = 300;
 
+fn build_cloud_http_client(timeout: Duration) -> Client {
+    // Disable HTTP redirects so sensitive chat/image payloads and Bearer tokens can never
+    // be redirected across hosts or downgraded from HTTPS to plaintext HTTP.
+    Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
 /// Validates an OpenAI-compatible cloud endpoint base URL.
 ///
 /// Permits `https://` for remote hosts and `http://` strictly for loopback hosts
@@ -198,10 +208,7 @@ impl OpenAiCompatLlmClient {
             api_key_env,
             temperature: 0.3,
             max_tokens: None,
-            client: Client::builder()
-                .timeout(DEFAULT_CLOUD_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            client: build_cloud_http_client(DEFAULT_CLOUD_TIMEOUT),
         })
     }
 
@@ -217,10 +224,7 @@ impl OpenAiCompatLlmClient {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         let safe_timeout = timeout.max(Duration::from_millis(50));
-        self.client = Client::builder()
-            .timeout(safe_timeout)
-            .build()
-            .unwrap_or_default();
+        self.client = build_cloud_http_client(safe_timeout);
         self
     }
 
@@ -379,6 +383,7 @@ impl OpenAiCompatLlmClient {
         raw_line: &str,
         full_content: &mut String,
         partial_calls: &mut BTreeMap<usize, PartialStreamToolCall>,
+        saw_finish_reason: &mut bool,
         token_tx: &mpsc::Sender<String>,
     ) -> Result<bool, CognitiveError> {
         let trimmed = raw_line.trim();
@@ -399,9 +404,30 @@ impl OpenAiCompatLlmClient {
         let val: serde_json::Value = serde_json::from_str(payload)
             .map_err(|e| CognitiveError::InvalidResponse(format!("Malformed SSE JSON: {e}")))?;
 
+        // Detect streaming API error payloads before inspecting choices so mid-stream failures
+        // never resolve as successful partial completions.
+        if let Some(err_val) = val.get("error")
+            && !err_val.is_null()
+        {
+            let err_msg = err_val["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| err_val.to_string());
+            return Err(CognitiveError::ServiceUnavailable(format!(
+                "Cloud SSE error: {}",
+                truncate_error_body(&err_msg)
+            )));
+        }
+
         let Some(choice) = val["choices"].as_array().and_then(|c| c.first()) else {
             return Ok(false);
         };
+        if choice["finish_reason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty())
+        {
+            *saw_finish_reason = true;
+        }
         let delta = &choice["delta"];
 
         if let Some(text) = delta["content"].as_str()
@@ -526,6 +552,7 @@ impl LlmClient for OpenAiCompatLlmClient {
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut full_content = String::new();
         let mut partial_calls: BTreeMap<usize, PartialStreamToolCall> = BTreeMap::new();
+        let mut saw_finish_reason = false;
         let mut done = false;
 
         while let Some(chunk) = resp
@@ -541,6 +568,7 @@ impl LlmClient for OpenAiCompatLlmClient {
                     &line_str,
                     &mut full_content,
                     &mut partial_calls,
+                    &mut saw_finish_reason,
                     &token_tx,
                 )
                 .await?
@@ -556,30 +584,46 @@ impl LlmClient for OpenAiCompatLlmClient {
 
         if !done && !byte_buf.is_empty() {
             let line_str = String::from_utf8_lossy(&byte_buf);
-            let _ =
-                Self::process_sse_line(&line_str, &mut full_content, &mut partial_calls, &token_tx)
-                    .await?;
+            let _ = Self::process_sse_line(
+                &line_str,
+                &mut full_content,
+                &mut partial_calls,
+                &mut saw_finish_reason,
+                &token_tx,
+            )
+            .await?;
         }
 
-        let assembled_calls: Vec<ToolCall> = partial_calls
-            .into_iter()
-            .filter_map(|(idx, tc)| {
-                let name = tc.name.trim().to_string();
-                if name.is_empty() {
-                    return None;
-                }
-                let arguments = if tc.arguments.trim().is_empty() {
-                    "{}".to_string()
-                } else {
-                    tc.arguments
-                };
-                Some(ToolCall {
-                    id: tc.id.unwrap_or_else(|| format!("call_{idx}")),
-                    name,
-                    arguments,
-                })
-            })
-            .collect();
+        // Reject interrupted streams lacking a terminal finish_reason so partial text or
+        // truncated tool calls are never executed as complete assistant responses.
+        if !saw_finish_reason {
+            return Err(CognitiveError::InvalidResponse(
+                "Cloud SSE stream terminated before receiving a terminal finish_reason".to_string(),
+            ));
+        }
+
+        let mut assembled_calls = Vec::new();
+        for (idx, tc) in partial_calls {
+            let name = tc.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = if tc.arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                serde_json::from_str::<serde_json::Value>(&tc.arguments).map_err(|e| {
+                    CognitiveError::InvalidResponse(format!(
+                        "Cloud SSE stream emitted invalid JSON arguments for tool '{name}': {e}"
+                    ))
+                })?;
+                tc.arguments
+            };
+            assembled_calls.push(ToolCall {
+                id: tc.id.unwrap_or_else(|| format!("call_{idx}")),
+                name,
+                arguments,
+            });
+        }
 
         let content = (!full_content.is_empty()).then_some(full_content);
         let tool_calls = (!assembled_calls.is_empty()).then_some(assembled_calls);

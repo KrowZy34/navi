@@ -3,14 +3,50 @@ use crate::cognitive::vision::TempWorkDir;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 pub const DEFAULT_FINGERPRINT_SECS: u32 = 6;
 pub const MIN_FINGERPRINT_SECS: u32 = 3;
 pub const MAX_FINGERPRINT_SECS: u32 = 12;
 const MONITOR_SAMPLE_RATE_HZ: u32 = 16_000;
-const WAV_HEADER_BYTES: u64 = 44;
+const PCM16_BYTES_PER_SAMPLE: usize = 2;
+
+/// Writes a standard 44-byte RIFF/WAVE header followed by mono 16-bit little-endian PCM data.
+fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, pcm_le: &[u8]) -> Result<(), String> {
+    let data_bytes = pcm_le.len() & !1;
+    if data_bytes == 0 {
+        return Err("No PCM16 samples to write".to_string());
+    }
+    let data_len = u32::try_from(data_bytes)
+        .map_err(|_| "Captured PCM audio exceeded WAV size limit".to_string())?;
+    let riff_size = data_len
+        .checked_add(36)
+        .ok_or_else(|| "Captured PCM audio exceeded RIFF size limit".to_string())?;
+    let byte_rate = sample_rate.saturating_mul(PCM16_BYTES_PER_SAMPLE as u32);
+    let block_align: u16 = PCM16_BYTES_PER_SAMPLE as u16;
+
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm_le[..data_bytes]);
+
+    std::fs::write(path, out)
+        .map_err(|e| format!("Failed to write temporary WAV '{}': {e}", path.display()))
+}
 
 pub fn identify_music_schema() -> ToolDefinition {
     ToolDefinition {
@@ -360,10 +396,13 @@ impl MusicRecognizer for CliMusicRecognizer {
         // Private mode-0700 RAII directory ensures captured desktop audio is always deleted on exit.
         let work_dir = TempWorkDir::new("music")?;
         let wav_path = work_dir.path().join("monitor_sample.wav");
-        let sample_count = secs.saturating_mul(MONITOR_SAMPLE_RATE_HZ).to_string();
+        let target_pcm_bytes = (secs as usize)
+            .saturating_mul(MONITOR_SAMPLE_RATE_HZ as usize)
+            .saturating_mul(PCM16_BYTES_PER_SAMPLE);
 
-        let mut rec_cmd = tokio::process::Command::new(&self.pw_record_bin);
-        rec_cmd
+        // Use portable raw stdout capture (`-a -`), supported across PipeWire 0.3/1.0/1.4/1.6+
+        // without relying on `-n/--sample-count` (which PipeWire 1.4.x rejects).
+        let mut child = tokio::process::Command::new(&self.pw_record_bin)
             .args([
                 "-P",
                 "{ stream.capture.sink=true }",
@@ -373,47 +412,89 @@ impl MusicRecognizer for CliMusicRecognizer {
                 "1",
                 "--format",
                 "s16",
-                "-n",
-                &sample_count,
+                "-a",
+                "-",
             ])
-            .arg(&wav_path)
-            .kill_on_drop(true);
-
-        let rec_timeout = Duration::from_secs((secs as u64).saturating_add(5));
-        let rec_out = tokio::time::timeout(rec_timeout, rec_cmd.output())
-            .await
-            .map_err(|_| {
-                format!(
-                    "La captura del monitor de PipeWire excedió el límite de {}s",
-                    rec_timeout.as_secs()
-                )
-            })?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .map_err(|e| format!("No se pudo ejecutar '{}': {e}", self.pw_record_bin))?;
 
-        if !rec_out.status.success() {
-            let stderr = String::from_utf8_lossy(&rec_out.stderr);
-            return Ok(MusicIdentification {
-                identified: false,
-                source: "unavailable".to_string(),
-                status: None,
-                title: None,
-                artist: None,
-                album: None,
-                genre: None,
-                year: None,
-                reason: Some(format!(
-                    "No se pudo capturar el monitor de salida de PipeWire: {}",
-                    stderr.trim()
-                )),
-                hint: Some(
-                    "Asegurate de que PipeWire esté activo y haya audio reproduciéndose."
-                        .to_string(),
-                ),
-            });
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to capture pw-record stdout pipe".to_string())?;
+        let mut stderr = child.stderr.take();
+
+        let rec_timeout = Duration::from_secs((secs as u64).saturating_add(5));
+        let mut pcm_bytes = Vec::with_capacity(target_pcm_bytes.min(512 * 1024));
+        let read_res = tokio::time::timeout(rec_timeout, async {
+            let mut chunk = [0u8; 8192];
+            while pcm_bytes.len() < target_pcm_bytes {
+                let remaining = target_pcm_bytes - pcm_bytes.len();
+                let to_read = remaining.min(chunk.len());
+                let n = stdout
+                    .read(&mut chunk[..to_read])
+                    .await
+                    .map_err(|e| format!("Error leyendo flujo de PipeWire: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                pcm_bytes.extend_from_slice(&chunk[..n]);
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+
+        let capture_complete = pcm_bytes.len() >= target_pcm_bytes;
+        if capture_complete || read_res.is_err() {
+            let _ = child.kill().await;
+        }
+        let exit_status = child.wait().await.ok();
+
+        let mut stderr_buf = Vec::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                err_pipe.read_to_end(&mut stderr_buf),
+            )
+            .await;
         }
 
-        let captured_bytes = std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
-        if captured_bytes <= WAV_HEADER_BYTES {
+        match read_res {
+            Err(_) if pcm_bytes.is_empty() => {
+                return Err(format!(
+                    "La captura del monitor de PipeWire excedió el límite de {}s",
+                    rec_timeout.as_secs()
+                ));
+            }
+            Ok(Err(e)) => return Err(e),
+            _ => {}
+        }
+
+        if pcm_bytes.len() < PCM16_BYTES_PER_SAMPLE {
+            if exit_status.is_some_and(|st| !st.success()) {
+                let stderr_text = String::from_utf8_lossy(&stderr_buf);
+                return Ok(MusicIdentification {
+                    identified: false,
+                    source: "unavailable".to_string(),
+                    status: None,
+                    title: None,
+                    artist: None,
+                    album: None,
+                    genre: None,
+                    year: None,
+                    reason: Some(format!(
+                        "No se pudo capturar el monitor de salida de PipeWire: {}",
+                        stderr_text.trim()
+                    )),
+                    hint: Some(
+                        "Asegurate de que PipeWire esté activo y haya audio reproduciéndose."
+                            .to_string(),
+                    ),
+                });
+            }
             return Ok(MusicIdentification {
                 identified: false,
                 source: "songrec".to_string(),
@@ -427,6 +508,8 @@ impl MusicRecognizer for CliMusicRecognizer {
                 hint: None,
             });
         }
+
+        write_pcm16_mono_wav(&wav_path, MONITOR_SAMPLE_RATE_HZ, &pcm_bytes)?;
 
         let mut songrec_cmd = tokio::process::Command::new(&self.songrec_bin);
         songrec_cmd
@@ -562,6 +645,9 @@ impl<R: MusicRecognizer> MusicToolHandler<R> {
         } else {
             serde_json::from_str(args).map_err(|e| format!("Invalid JSON arguments: {e}"))?
         };
+        if !val.is_object() {
+            return Err("Tool arguments for 'identify_music' must be a JSON object".to_string());
+        }
 
         let duration_secs = match val.get("duration_secs") {
             None | Some(serde_json::Value::Null) => DEFAULT_FINGERPRINT_SECS,
