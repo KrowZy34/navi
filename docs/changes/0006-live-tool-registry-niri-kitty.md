@@ -1,7 +1,7 @@
 # Change 0006: LiveToolRegistry, Niri 26.04 IPC Workspaces, PID-Matched Kitty Remote, and Phase 1 Streaming Fixes
 
 - **Date:** 2026-12-22
-- **Issue:** Closes `#4` (Phase 2 — Niri 26.04, Kitty/Neovim & PolicyEngine)
+- **Issue / PR:** Closes `#4` · PR `#15` (`386c9c3`)
 
 ## Summary
 Replaced `MockToolRegistry` in production with a deduplicated, fail-closed `LiveToolRegistry` wired to real Niri 26.04 IPC (3-tier workspace resolution + renaming), PID-matched Kitty remote control (`ls`, `get-text`, `send-text` via `--to unix:/tmp/kitty-<pid>`), and zero-VRAM Linux system/PipeWire/media tools. Also fixed three Phase 1 edge cases discovered during live testing (generic Whisper parenthesized/bracketed non-speech markers, raw byte buffering for multi-byte UTF-8 NDJSON chunks, and logging LLM errors in `src/main.rs`).
