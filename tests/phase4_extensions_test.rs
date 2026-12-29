@@ -280,6 +280,30 @@ exit 1
             .await
             .is_err()
     );
+
+    // Scenario E: Recorder that closes stdout early and sleeps MUST be terminated & reaped within deadline
+    let fake_pw_hang = write_exec_script(
+        &tmp.0,
+        "pw_record_hang.sh",
+        "#!/usr/bin/env sh\nexec 1>&-\nexec sleep 30\n",
+    );
+    let rec_e = Arc::new(CliMusicRecognizer::new().with_bins(
+        fake_playerctl_empty.to_string_lossy(),
+        fake_pw_hang.to_string_lossy(),
+        fake_songrec.to_string_lossy(),
+    ));
+    let handler_e = MusicToolHandler::new(rec_e);
+    let start = std::time::Instant::now();
+    let out_e = tokio::time::timeout(
+        Duration::from_secs(3),
+        handler_e.identify_music(r#"{"duration_secs":3}"#),
+    )
+    .await
+    .expect("identify_music must not hang when recorder closes stdout and stays alive")
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let json_e: serde_json::Value = serde_json::from_str(&out_e).unwrap();
+    assert_eq!(json_e["identified"], false);
 }
 
 struct FailingStreamPrimary {

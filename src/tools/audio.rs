@@ -428,8 +428,9 @@ impl MusicRecognizer for CliMusicRecognizer {
         let mut stderr = child.stderr.take();
 
         let rec_timeout = Duration::from_secs((secs as u64).saturating_add(5));
+        let capture_deadline = tokio::time::Instant::now() + rec_timeout;
         let mut pcm_bytes = Vec::with_capacity(target_pcm_bytes.min(512 * 1024));
-        let read_res = tokio::time::timeout(rec_timeout, async {
+        let read_res = tokio::time::timeout_at(capture_deadline, async {
             let mut chunk = [0u8; 8192];
             while pcm_bytes.len() < target_pcm_bytes {
                 let remaining = target_pcm_bytes - pcm_bytes.len();
@@ -448,10 +449,28 @@ impl MusicRecognizer for CliMusicRecognizer {
         .await;
 
         let capture_complete = pcm_bytes.len() >= target_pcm_bytes;
-        if capture_complete || read_res.is_err() {
+        let read_failed = read_res.is_err() || matches!(read_res, Ok(Err(_)));
+        let exit_status = if capture_complete || read_failed {
             let _ = child.kill().await;
-        }
-        let exit_status = child.wait().await.ok();
+            tokio::time::timeout(Duration::from_secs(1), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            // Bound wait() if the recorder closed stdout early but stayed alive; kill and reap.
+            let wait_until =
+                capture_deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
+            match tokio::time::timeout_at(wait_until, child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                _ => {
+                    let _ = child.kill().await;
+                    tokio::time::timeout(Duration::from_secs(1), child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                }
+            }
+        };
 
         let mut stderr_buf = Vec::new();
         if let Some(ref mut err_pipe) = stderr {

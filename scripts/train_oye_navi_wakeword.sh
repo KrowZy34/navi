@@ -9,8 +9,9 @@ RAW_WORKDIR="${NAVI_WAKEWORD_WORKDIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/navi-wak
 MODEL_DIR="${NAVI_MODEL_DIR:-${HOME}/.local/share/navi/models/wakeword}"
 TARGET_ONNX="${MODEL_DIR}/oye_navi.onnx"
 
-# Compatible generator fork exposing top-level generate_samples.py required by openWakeWord/train.py
-PIPER_GEN_REPO="https://github.com/dscripka/piper-sample-generator.git"
+# Pinned official openWakeWord generator revision exposing generate_samples.py and matching v2.0.0 checkpoint
+PIPER_GEN_REPO="https://github.com/rhasspy/piper-sample-generator.git"
+PIPER_GEN_COMMIT="213d4d5"
 PIPER_GEN_CHECKPOINT_URL="https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt"
 
 MODE="train"
@@ -220,13 +221,13 @@ case "${MODE}" in
   dry-run)
     echo "Workspace:     ${WORKDIR}"
     echo "Config:        ${TEMPLATE_YAML}"
-    echo "Generator:     ${PIPER_GEN_REPO}"
+    echo "Generator:     ${PIPER_GEN_REPO}@${PIPER_GEN_COMMIT}"
     echo "Target ONNX:   ${TARGET_ONNX}"
     if [[ -n "${STEPS_OVERRIDE}" ]]; then
       echo "Steps:         ${STEPS_OVERRIDE}"
     fi
     echo "Pipeline stages:"
-    echo "  1. Prepare Python venv, dscripka/openWakeWord, dscripka/piper-sample-generator, and training deps"
+    echo "  1. Prepare Python venv, dscripka/openWakeWord, rhasspy/piper-sample-generator@${PIPER_GEN_COMMIT}, and training deps"
     echo "  2. Provision piper-sample-generator checkpoint and openWakeWord feature extractor assets"
     echo "  3. python openWakeWord/openwakeword/train.py --training_config ${WORKDIR}/oye_navi_training.yaml --generate_clips"
     echo "  4. python openWakeWord/openwakeword/train.py --training_config ${WORKDIR}/oye_navi_training.yaml --augment_clips"
@@ -244,10 +245,11 @@ if [[ ! -d "openWakeWord" ]]; then
   git clone --depth 1 https://github.com/dscripka/openWakeWord.git
 fi
 if [[ ! -d "piper-sample-generator" ]]; then
-  git clone --depth 1 "${PIPER_GEN_REPO}"
+  git clone "${PIPER_GEN_REPO}" piper-sample-generator
 fi
+git -C piper-sample-generator checkout -q "${PIPER_GEN_COMMIT}"
 if [[ ! -f "piper-sample-generator/generate_samples.py" ]]; then
-  echo "Error: piper-sample-generator/generate_samples.py missing; verify compatible fork (${PIPER_GEN_REPO})" >&2
+  echo "Error: piper-sample-generator/generate_samples.py missing at ${PIPER_GEN_COMMIT} (${PIPER_GEN_REPO})" >&2
   exit 1
 fi
 
@@ -259,17 +261,25 @@ source .venv/bin/activate
 
 pip install --upgrade pip
 pip install \
-  torch torchaudio torchinfo torchmetrics speechbrain \
+  torch torchaudio torchinfo torchmetrics speechbrain scikit-learn \
   audiomentations torch-audiomentations acoustics pronouncing datasets \
-  mutagen pyyaml tqdm scipy numpy onnx onnxruntime piper-phonemize
+  mutagen pyyaml tqdm scipy numpy onnx onnxruntime piper-phonemize webrtcvad
 pip install --no-deps -e ./openWakeWord
 
-# Provision piper-sample-generator TTS checkpoint expected by generate_samples.py
+# Provision piper-sample-generator TTS checkpoint atomically (matches 213d4d5 models/en_US-libritts_r-medium.pt)
 mkdir -p "${WORKDIR}/piper-sample-generator/models"
 PIPER_CKPT="${WORKDIR}/piper-sample-generator/models/en_US-libritts_r-medium.pt"
 if [[ ! -s "${PIPER_CKPT}" ]]; then
   echo "Downloading piper-sample-generator checkpoint to ${PIPER_CKPT}..."
-  curl -fL "${PIPER_GEN_CHECKPOINT_URL}" -o "${PIPER_CKPT}"
+  PIPER_CKPT_TMP="${PIPER_CKPT}.part.$$"
+  rm -f "${PIPER_CKPT_TMP}"
+  if curl -fL "${PIPER_GEN_CHECKPOINT_URL}" -o "${PIPER_CKPT_TMP}" && [[ -s "${PIPER_CKPT_TMP}" ]]; then
+    mv -f "${PIPER_CKPT_TMP}" "${PIPER_CKPT}"
+  else
+    rm -f "${PIPER_CKPT_TMP}"
+    echo "Error: failed to download piper-sample-generator checkpoint from ${PIPER_GEN_CHECKPOINT_URL}" >&2
+    exit 1
+  fi
 fi
 
 # Provision openWakeWord feature extractors into the package resources/models directory
