@@ -11,6 +11,7 @@ pub const MAX_ATSPI_NODES: usize = 150;
 pub const DEFAULT_ATSPI_MAX_SUMMARY_CHARS: usize = 2400;
 pub const MAX_ATSPI_CHILDREN_PER_NODE: usize = 40;
 pub const MAX_ATSPI_NODE_TEXT_CHARS: usize = 240;
+const MAX_ATSPI_CACHE_TEXT_HYDRATIONS: usize = 24;
 
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -109,33 +110,80 @@ pub fn decode_atspi_state_bits(words: &[u32]) -> AtspiStates {
 /// Maps numeric AT-SPI2 `AtspiRole` IDs (used in `Cache.GetItems`) to canonical role names.
 pub fn role_id_to_name(role_id: u32) -> &'static str {
     match role_id {
+        0 => "invalid",
+        2 => "alert",
         7 => "check-box",
+        8 => "check-menu-item",
+        10 => "column-header",
         11 => "combo-box",
         16 => "dialog",
+        17 => "directory-pane",
+        19 => "file-chooser",
         23 => "frame",
+        26 => "icon",
         29 => "label",
         31 => "list",
         32 => "list-item",
+        33 => "menu",
+        34 => "menu-bar",
         35 => "menu-item",
         37 => "page-tab",
         38 => "page-tab-list",
         39 => "panel",
         40 => "password-text",
+        43 => "button",
         44 => "radio-button",
+        45 => "radio-menu-item",
+        51 => "slider",
+        52 => "spin-button",
         54 => "status-bar",
+        55 => "table",
         56 => "table-cell",
+        60 => "terminal",
         61 => "text",
         62 => "toggle-button",
         63 => "tool-bar",
         65 => "tree",
+        66 => "tree-table",
+        67 => "unknown",
+        69 => "window",
+        73 => "paragraph",
         75 => "application",
+        76 => "autocomplete",
+        77 => "editbar",
         79 => "entry",
+        81 => "caption",
+        82 => "document-frame",
         83 => "heading",
+        85 => "section",
         88 => "link",
+        90 => "table-row",
         91 => "tree-item",
+        94 => "document-text",
         95 => "document-web",
+        98 => "list-box",
+        101 => "notification",
+        102 => "info-bar",
+        104 => "title-bar",
+        116 => "static",
+        130 => "switch",
         _ => "unknown",
     }
+}
+
+fn is_priority_text_role(norm_role: &str) -> bool {
+    matches!(
+        norm_role,
+        "entry"
+            | "text"
+            | "editbar"
+            | "spin-button"
+            | "combo-box"
+            | "autocomplete"
+            | "document-text"
+            | "paragraph"
+            | "terminal"
+    )
 }
 
 /// Returns `true` for password input roles whose contents MUST always be redacted.
@@ -252,16 +300,38 @@ fn try_consume_budget(used: &mut usize, limit: usize, item_chars: usize) -> bool
     }
 }
 
-/// Picks the single matching top-level window index among `candidates` `(name, active_or_focused)`.
-/// When `shared_pid` is true and multiple top-level windows exist, requires an unambiguous match
-/// or returns `Err(DesktopError::AtspiUnavailable)` instead of attributing combined app state.
+/// Picks the single matching top-level window index among `candidates` `(Option<name>, active_or_focused)`.
+///
+/// Fails closed whenever candidate enumeration is incomplete (`candidates_incomplete == true` or any
+/// candidate's title failed to read):
+/// - For `shared_pid == true`, returns `Err(DesktopError::AtspiUnavailable)` so an unread or omitted
+///   duplicate window can never cause another window's subtree to be returned as "unique".
+/// - For `shared_pid == false`, returns `Ok(None)` so bounded unscoped traversal proceeds with truncation.
 fn pick_top_level_window_index(
-    candidates: &[(String, bool)],
+    candidates: &[(Option<String>, bool)],
+    candidates_incomplete: bool,
     window_title: Option<&str>,
     shared_pid: bool,
     pid: i32,
 ) -> Result<Option<usize>, DesktopError> {
+    let any_unresolved = candidates_incomplete || candidates.iter().any(|(name, _)| name.is_none());
+
     if candidates.is_empty() {
+        if shared_pid {
+            return Err(DesktopError::AtspiUnavailable(format!(
+                "Multiple windows share PID {pid} and AT-SPI2 exposed no top-level window candidates for '{}'",
+                window_title.unwrap_or("unknown")
+            )));
+        }
+        return Ok(None);
+    }
+    if any_unresolved {
+        if shared_pid {
+            return Err(DesktopError::AtspiUnavailable(format!(
+                "Multiple windows share PID {pid} and top-level AT-SPI2 window candidates were incomplete for '{}'",
+                window_title.unwrap_or("unknown")
+            )));
+        }
         return Ok(None);
     }
     if candidates.len() == 1 && !shared_pid {
@@ -275,29 +345,42 @@ fn pick_top_level_window_index(
         let exact: Vec<usize> = candidates
             .iter()
             .enumerate()
-            .filter(|(_, (name, _))| name.trim().to_lowercase() == q)
+            .filter(|(_, (name, _))| {
+                name.as_deref()
+                    .is_some_and(|n| n.trim().to_lowercase() == q)
+            })
             .map(|(i, _)| i)
             .collect();
         if exact.len() == 1 {
             return Ok(Some(exact[0]));
         }
+        if exact.len() > 1 && shared_pid {
+            return Err(DesktopError::AtspiUnavailable(format!(
+                "Multiple windows share PID {pid} with duplicate AT-SPI2 title '{}'",
+                title
+            )));
+        }
 
-        // Tier 2: Unique substring match in either direction
-        let sub: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, _))| {
-                let n = name.trim().to_lowercase();
-                !n.is_empty() && (n.contains(&q) || q.contains(&n))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if sub.len() == 1 {
-            return Ok(Some(sub[0]));
+        // Tier 2: Unique substring match in either direction (only when there were no exact matches)
+        if exact.is_empty() {
+            let sub: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| {
+                    name.as_deref().is_some_and(|raw| {
+                        let n = raw.trim().to_lowercase();
+                        !n.is_empty() && (n.contains(&q) || q.contains(&n))
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if sub.len() == 1 {
+                return Ok(Some(sub[0]));
+            }
         }
     }
 
-    // Tier 3: Unique active/focused window when title wasn't sufficient and not tied
+    // Tier 3: Unique active/focused window when title wasn't sufficient and PID is not shared
     if !shared_pid {
         let active: Vec<usize> = candidates
             .iter()
@@ -317,6 +400,62 @@ fn pick_top_level_window_index(
     )))
 }
 
+fn select_window_subtree_range<T, FDepth, FName, FActive>(
+    items: &[T],
+    window_title: Option<&str>,
+    shared_pid: bool,
+    pid: i32,
+    get_depth: FDepth,
+    get_name: FName,
+    is_active: FActive,
+) -> Result<Option<(usize, usize)>, DesktopError>
+where
+    FDepth: Fn(&T) -> usize,
+    FName: Fn(&T) -> String,
+    FActive: Fn(&T) -> bool,
+{
+    let top_level_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| get_depth(item) == 1)
+        .map(|(i, _)| i)
+        .collect();
+
+    if top_level_indices.is_empty() {
+        if shared_pid {
+            return Err(DesktopError::AtspiUnavailable(format!(
+                "Multiple windows share PID {pid} and AT-SPI2 exposed no top-level window subtree for '{}'",
+                window_title.unwrap_or("unknown")
+            )));
+        }
+        return Ok(None);
+    }
+    if top_level_indices.len() == 1 && !shared_pid {
+        return Ok(None);
+    }
+
+    let candidates: Vec<(Option<String>, bool)> = top_level_indices
+        .iter()
+        .map(|&idx| {
+            let item = &items[idx];
+            (Some(get_name(item)), is_active(item))
+        })
+        .collect();
+
+    let Some(chosen_pos) =
+        pick_top_level_window_index(&candidates, false, window_title, shared_pid, pid)?
+    else {
+        return Ok(None);
+    };
+
+    let start_idx = top_level_indices[chosen_pos];
+    let end_idx = top_level_indices
+        .get(chosen_pos + 1)
+        .copied()
+        .unwrap_or(items.len());
+    Ok(Some((start_idx, end_idx)))
+}
+
 /// Filters a flat pre-order application tree (`depth == 0` app root, `depth == 1` top-level windows)
 /// strictly to the target window subtree when multiple windows exist or `shared_pid` is set.
 pub fn filter_window_subtree(
@@ -325,38 +464,18 @@ pub fn filter_window_subtree(
     shared_pid: bool,
     pid: i32,
 ) -> Result<Vec<AtspiNode>, DesktopError> {
-    let top_level_indices: Vec<usize> = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.depth == 1)
-        .map(|(i, _)| i)
-        .collect();
-
-    if top_level_indices.is_empty() {
-        return Ok(nodes.to_vec());
-    }
-    if top_level_indices.len() == 1 && !shared_pid {
-        return Ok(nodes.to_vec());
-    }
-
-    let candidates: Vec<(String, bool)> = top_level_indices
-        .iter()
-        .map(|&idx| {
-            let n = &nodes[idx];
-            (n.name.clone(), n.active || n.focused)
-        })
-        .collect();
-
-    let Some(chosen_pos) = pick_top_level_window_index(&candidates, window_title, shared_pid, pid)?
+    let Some((start_idx, end_idx)) = select_window_subtree_range(
+        nodes,
+        window_title,
+        shared_pid,
+        pid,
+        |n| n.depth,
+        |n| n.name.clone(),
+        |n| n.active || n.focused,
+    )?
     else {
         return Ok(nodes.to_vec());
     };
-
-    let start_idx = top_level_indices[chosen_pos];
-    let end_idx = top_level_indices
-        .get(chosen_pos + 1)
-        .copied()
-        .unwrap_or(nodes.len());
 
     let mut filtered = Vec::with_capacity((end_idx - start_idx) + 1);
     if let Some(root) = nodes.first()
@@ -365,6 +484,44 @@ pub fn filter_window_subtree(
         filtered.push(root.clone());
     }
     filtered.extend_from_slice(&nodes[start_idx..end_idx]);
+    Ok(filtered)
+}
+
+#[derive(Debug, Clone)]
+struct CachedAtspiEntry {
+    bus: String,
+    object_path: String,
+    role_id: u32,
+    has_text_iface: bool,
+    node: AtspiNode,
+}
+
+fn filter_cached_window_subtree(
+    entries: &[CachedAtspiEntry],
+    window_title: Option<&str>,
+    shared_pid: bool,
+    pid: i32,
+) -> Result<Vec<CachedAtspiEntry>, DesktopError> {
+    let Some((start_idx, end_idx)) = select_window_subtree_range(
+        entries,
+        window_title,
+        shared_pid,
+        pid,
+        |e| e.node.depth,
+        |e| e.node.name.clone(),
+        |e| e.node.active || e.node.focused,
+    )?
+    else {
+        return Ok(entries.to_vec());
+    };
+
+    let mut filtered = Vec::with_capacity((end_idx - start_idx) + 1);
+    if let Some(root) = entries.first()
+        && root.node.depth == 0
+    {
+        filtered.push(root.clone());
+    }
+    filtered.extend_from_slice(&entries[start_idx..end_idx]);
     Ok(filtered)
 }
 
@@ -671,19 +828,22 @@ pub fn parse_busctl_accessible_props(raw: &str) -> Option<(String, String, i32)>
 }
 
 /// Decodes `org.a11y.atspi.Cache.GetItems` supporting BOTH documented AT-SPI2 signatures:
-/// - AT-SPI2 2.58+ (`a((so)(so)(so)iiassusau)` — fields 6..=9 for name/role/desc/states)
-/// - Legacy Qt (`a((so)(so)(so)a(so)assusau)` — fields 5..=8 for name/role/desc/states)
+/// - AT-SPI2 2.58+ (`a((so)(so)(so)iiassusau)` — field 5 interfaces, fields 6..=9 name/role/desc/states)
+/// - Legacy Qt (`a((so)(so)(so)a(so)assusau)` — field 4 interfaces, fields 5..=8 name/role/desc/states)
 ///
-/// Rejects unsupported signatures cleanly by returning an empty `Vec` so BFS fallback executes.
-pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
+/// Retains `(bus, object_path, role_id, has_text_iface)` so the fast path can hydrate `Text.GetText`
+/// values for bounded non-password controls. Rejects unsupported or malformed payloads cleanly by
+/// returning an empty `Vec` so BFS fallback executes.
+fn parse_busctl_cache_entries(raw: &str, target_bus: &str) -> Vec<CachedAtspiEntry> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
     };
-    let (min_fields, name_idx, role_idx, desc_idx, state_idx) = match val["type"].as_str() {
-        Some(CACHE_SIG_ATSPI_2_58) => (10usize, 6usize, 7usize, 8usize, 9usize),
-        Some(CACHE_SIG_LEGACY_QT) => (9usize, 5usize, 6usize, 7usize, 8usize),
-        _ => return Vec::new(),
-    };
+    let (min_fields, ifaces_idx, name_idx, role_idx, desc_idx, state_idx) =
+        match val["type"].as_str() {
+            Some(CACHE_SIG_ATSPI_2_58) => (10usize, 5usize, 6usize, 7usize, 8usize, 9usize),
+            Some(CACHE_SIG_LEGACY_QT) => (9usize, 4usize, 5usize, 6usize, 7usize, 8usize),
+            _ => return Vec::new(),
+        };
 
     let Some(items) = val["data"]
         .as_array()
@@ -695,24 +855,29 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
 
     let mut parent_map: HashMap<String, String> = HashMap::new();
     let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut node_map: HashMap<String, AtspiNode> = HashMap::new();
+    let mut entry_map: HashMap<String, CachedAtspiEntry> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
     for item in items {
         let Some(fields) = item.as_array() else {
-            continue;
+            return Vec::new();
         };
         if fields.len() < min_fields {
-            continue;
+            return Vec::new();
         }
         let Some(node_pair) = fields[0].as_array() else {
-            continue;
+            return Vec::new();
         };
         let bus = node_pair.first().and_then(|v| v.as_str()).unwrap_or("");
         let path = node_pair.get(1).and_then(|v| v.as_str()).unwrap_or("");
         if bus != target_bus || path.is_empty() {
             continue;
         }
+
+        // Fail closed on malformed numeric role IDs so password-text can never be misclassified.
+        let Some(role_id) = fields[role_idx].as_u64().map(|v| v as u32) else {
+            return Vec::new();
+        };
 
         if let Some(parent_pair) = fields[2].as_array()
             && let Some(parent_path) = parent_pair.get(1).and_then(|v| v.as_str())
@@ -726,8 +891,10 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
                 .push(path.to_string());
         }
 
+        let has_text_iface = fields[ifaces_idx]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(ATSPI_TEXT_IFACE)));
         let name = fields[name_idx].as_str().unwrap_or("").to_string();
-        let role_id = fields[role_idx].as_u64().unwrap_or(0) as u32;
         let role = role_id_to_name(role_id).to_string();
         let description = fields[desc_idx].as_str().unwrap_or("").to_string();
         let state_words: Vec<u32> = fields[state_idx]
@@ -740,23 +907,29 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
             .unwrap_or_default();
         let states = decode_atspi_state_bits(&state_words);
 
-        if !node_map.contains_key(path) {
+        if !entry_map.contains_key(path) {
             order.push(path.to_string());
         }
-        node_map.insert(
+        entry_map.insert(
             path.to_string(),
-            AtspiNode {
-                depth: 0,
-                role,
-                name,
-                description,
-                text: None,
-                focused: states.focused,
-                selected: states.selected,
-                active: states.active,
-                // Strictly preserve SHOWING (do not conflate VISIBLE with SHOWING!)
-                showing: states.showing,
-                checked: states.checked,
+            CachedAtspiEntry {
+                bus: bus.to_string(),
+                object_path: path.to_string(),
+                role_id,
+                has_text_iface,
+                node: AtspiNode {
+                    depth: 0,
+                    role,
+                    name,
+                    description,
+                    text: None,
+                    focused: states.focused,
+                    selected: states.selected,
+                    active: states.active,
+                    // Strictly preserve SHOWING (do not conflate VISIBLE with SHOWING!)
+                    showing: states.showing,
+                    checked: states.checked,
+                },
             },
         );
     }
@@ -767,12 +940,12 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
         .filter(|p| {
             parent_map
                 .get(*p)
-                .is_none_or(|parent| !node_map.contains_key(parent))
+                .is_none_or(|parent| !entry_map.contains_key(parent))
         })
         .cloned()
         .collect();
 
-    let mut result = Vec::with_capacity(node_map.len());
+    let mut result = Vec::with_capacity(entry_map.len());
     let mut visited = HashSet::new();
     let mut stack: Vec<(String, usize)> = roots.into_iter().rev().map(|r| (r, 0)).collect();
 
@@ -780,9 +953,9 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
         if !visited.insert(path.clone()) {
             continue;
         }
-        if let Some(mut node) = node_map.remove(&path) {
-            node.depth = depth.min(MAX_ATSPI_DEPTH + 1);
-            result.push(node);
+        if let Some(mut entry) = entry_map.remove(&path) {
+            entry.node.depth = depth.min(MAX_ATSPI_DEPTH + 1);
+            result.push(entry);
         }
         if let Some(kids) = children_map.get(&path) {
             for kid in kids.iter().rev() {
@@ -794,6 +967,18 @@ pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
     }
 
     result
+}
+
+/// Decodes `org.a11y.atspi.Cache.GetItems` supporting BOTH documented AT-SPI2 signatures:
+/// - AT-SPI2 2.58+ (`a((so)(so)(so)iiassusau)` — fields 6..=9 for name/role/desc/states)
+/// - Legacy Qt (`a((so)(so)(so)a(so)assusau)` — fields 5..=8 for name/role/desc/states)
+///
+/// Rejects unsupported signatures cleanly by returning an empty `Vec` so BFS fallback executes.
+pub fn parse_busctl_cache_items(raw: &str, target_bus: &str) -> Vec<AtspiNode> {
+    parse_busctl_cache_entries(raw, target_bus)
+        .into_iter()
+        .map(|entry| entry.node)
+        .collect()
 }
 
 /// Checks `/proc/<pid>/stat` parent chain (up to 3 hops) to see if `candidate_pid` is an ancestor
@@ -1059,7 +1244,8 @@ impl AtspiClient for BusctlAtspiClient {
             app_hint.unwrap_or("unknown").to_string()
         };
 
-        // Fast path: query the matched APPLICATION's Cache.GetItems (`target_bus`) supporting both signatures.
+        // Fast path: query the matched APPLICATION's Cache.GetItems (`target_bus`) supporting both
+        // signatures, scope to the target window, and hydrate bounded non-password `Text.GetText` values.
         if let Ok(cache_raw) = self
             .call_a11y_until(
                 &addr_arg,
@@ -1068,19 +1254,95 @@ impl AtspiClient for BusctlAtspiClient {
             )
             .await
         {
-            let cached_nodes = parse_busctl_cache_items(&cache_raw, &target_bus);
-            if !cached_nodes.is_empty() {
-                let scoped = filter_window_subtree(
-                    &cached_nodes,
+            let cached_entries = parse_busctl_cache_entries(&cache_raw, &target_bus);
+            let cache_usable =
+                cached_entries.len() > 1 || (cached_entries.len() == 1 && root_child_count == 0);
+            if cache_usable {
+                let mut scoped_entries = filter_cached_window_subtree(
+                    &cached_entries,
                     opts.window_title.as_deref(),
                     opts.shared_pid,
                     matched_pid,
                 )?;
+
+                let mut priority_indices = Vec::new();
+                let mut secondary_indices = Vec::new();
+                let mut visitable = 0usize;
+                for (idx, entry) in scoped_entries.iter().enumerate() {
+                    if entry.node.depth > opts.max_depth {
+                        continue;
+                    }
+                    if visitable >= opts.max_nodes {
+                        break;
+                    }
+                    visitable += 1;
+
+                    // Fail closed: NEVER call Text.GetText on password, invalid, or unknown roles.
+                    let role_safe_for_text = entry.role_id != 0
+                        && entry.role_id != 40
+                        && entry.role_id != 67
+                        && !is_password_role(&entry.node.role);
+                    if !entry.has_text_iface
+                        || !role_safe_for_text
+                        || !(entry.node.showing || entry.node.focused || entry.node.active)
+                    {
+                        continue;
+                    }
+
+                    let norm_role = normalize_role(&entry.node.role);
+                    if entry.node.focused || is_priority_text_role(&norm_role) {
+                        priority_indices.push(idx);
+                    } else {
+                        secondary_indices.push(idx);
+                    }
+                }
+
+                let mut cache_truncated = false;
+                let cap_str = MAX_ATSPI_NODE_TEXT_CHARS.to_string();
+                for (hydrated, idx) in priority_indices
+                    .into_iter()
+                    .chain(secondary_indices)
+                    .enumerate()
+                {
+                    if hydrated >= MAX_ATSPI_CACHE_TEXT_HYDRATIONS || Instant::now() >= deadline {
+                        cache_truncated = true;
+                        break;
+                    }
+                    let bus = scoped_entries[idx].bus.clone();
+                    let obj_path = scoped_entries[idx].object_path.clone();
+                    match self
+                        .call_a11y_until(
+                            &addr_arg,
+                            &[
+                                &bus,
+                                &obj_path,
+                                ATSPI_TEXT_IFACE,
+                                "GetText",
+                                "ii",
+                                "0",
+                                &cap_str,
+                            ],
+                            deadline,
+                        )
+                        .await
+                    {
+                        Ok(text_raw) => {
+                            scoped_entries[idx].node.text =
+                                parse_busctl_string(&text_raw).filter(|t| !t.trim().is_empty());
+                        }
+                        Err(_) => {
+                            cache_truncated = true;
+                        }
+                    }
+                }
+
+                let scoped_nodes: Vec<AtspiNode> =
+                    scoped_entries.into_iter().map(|entry| entry.node).collect();
                 return Ok(summarize_atspi_nodes(
                     app_name,
                     matched_pid,
-                    &scoped,
-                    false,
+                    &scoped_nodes,
+                    cache_truncated,
                     &opts,
                 ));
             }
@@ -1125,65 +1387,88 @@ impl AtspiClient for BusctlAtspiClient {
         visited_paths.insert((target_bus.clone(), target_root.clone()));
         let mut truncated = false;
 
-        // Disambiguate top-level window when multiple frames exist or multiple Niri windows share PID
-        let selected_top_level: Vec<(String, String)> =
-            if top_level_children.len() > 1 || opts.shared_pid {
-                let mut candidates = Vec::new();
-                let inspected_top: Vec<(String, String)> = top_level_children
-                    .into_iter()
-                    .take(MAX_ATSPI_CHILDREN_PER_NODE)
-                    .collect();
-                for (cbus, cpath) in &inspected_top {
-                    let cname = self
-                        .call_a11y_until(
-                            &addr_arg,
-                            &[
-                                cbus,
-                                cpath,
-                                DBUS_PROPS_IFACE,
-                                "GetAll",
-                                "s",
-                                ATSPI_ACCESSIBLE_IFACE,
-                            ],
-                            deadline,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| parse_busctl_accessible_props(&r))
-                        .map(|(n, _, _)| n)
-                        .unwrap_or_default();
-                    let cstates = self
-                        .call_a11y_until(
-                            &addr_arg,
-                            &[cbus, cpath, ATSPI_ACCESSIBLE_IFACE, "GetState"],
-                            deadline,
-                        )
-                        .await
-                        .ok()
-                        .map(|r| decode_atspi_state_bits(&parse_busctl_state_bits(&r)))
-                        .unwrap_or_default();
-                    candidates.push((cname, cstates.active || cstates.focused));
-                }
-                match pick_top_level_window_index(
-                    &candidates,
-                    opts.window_title.as_deref(),
-                    opts.shared_pid,
-                    matched_pid,
-                )? {
-                    Some(idx) => vec![inspected_top[idx].clone()],
-                    None => inspected_top,
-                }
-            } else {
-                top_level_children
-            };
-
-        if selected_top_level.len() > MAX_ATSPI_CHILDREN_PER_NODE {
+        // Check candidate completeness BEFORE applying MAX_ATSPI_CHILDREN_PER_NODE so we never
+        // infer false title uniqueness or lose truncation tracking on apps with > 40 windows.
+        let top_level_exceeded_limit = top_level_children.len() > MAX_ATSPI_CHILDREN_PER_NODE;
+        if top_level_exceeded_limit {
+            if opts.shared_pid {
+                return Err(DesktopError::AtspiUnavailable(format!(
+                    "Application PID {matched_pid} exposes {} top-level AT-SPI2 windows (exceeds limit {MAX_ATSPI_CHILDREN_PER_NODE}); cannot reliably verify uniqueness for '{}'",
+                    top_level_children.len(),
+                    opts.window_title.as_deref().unwrap_or("unknown")
+                )));
+            }
             truncated = true;
         }
-        for (cbus, cpath) in selected_top_level
+
+        let inspected_top: Vec<(String, String)> = top_level_children
             .into_iter()
             .take(MAX_ATSPI_CHILDREN_PER_NODE)
+            .collect();
+
+        // Disambiguate top-level window when multiple frames exist or multiple Niri windows share PID.
+        // Skip candidate probing when top-level children already exceeded the cap (!shared_pid),
+        // since incomplete candidates cannot prove uniqueness and unscoped traversal already runs.
+        let selected_top_level: Vec<(String, String)> = if !top_level_exceeded_limit
+            && (inspected_top.len() > 1 || opts.shared_pid)
         {
+            let mut candidates = Vec::with_capacity(inspected_top.len());
+            let mut candidates_incomplete = false;
+            for (cbus, cpath) in &inspected_top {
+                let cname = self
+                    .call_a11y_until(
+                        &addr_arg,
+                        &[
+                            cbus,
+                            cpath,
+                            DBUS_PROPS_IFACE,
+                            "GetAll",
+                            "s",
+                            ATSPI_ACCESSIBLE_IFACE,
+                        ],
+                        deadline,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| parse_busctl_accessible_props(&r))
+                    .map(|(n, _, _)| n);
+                if cname.is_none() {
+                    if opts.shared_pid {
+                        return Err(DesktopError::AtspiUnavailable(format!(
+                            "Failed to read top-level AT-SPI2 window title for shared PID {matched_pid}; cannot verify uniqueness for '{}'",
+                            opts.window_title.as_deref().unwrap_or("unknown")
+                        )));
+                    }
+                    candidates_incomplete = true;
+                    truncated = true;
+                }
+                let cstates = self
+                    .call_a11y_until(
+                        &addr_arg,
+                        &[cbus, cpath, ATSPI_ACCESSIBLE_IFACE, "GetState"],
+                        deadline,
+                    )
+                    .await
+                    .ok()
+                    .map(|r| decode_atspi_state_bits(&parse_busctl_state_bits(&r)))
+                    .unwrap_or_default();
+                candidates.push((cname, cstates.active || cstates.focused));
+            }
+            match pick_top_level_window_index(
+                &candidates,
+                candidates_incomplete,
+                opts.window_title.as_deref(),
+                opts.shared_pid,
+                matched_pid,
+            )? {
+                Some(idx) => vec![inspected_top[idx].clone()],
+                None => inspected_top,
+            }
+        } else {
+            inspected_top
+        };
+
+        for (cbus, cpath) in selected_top_level {
             if visited_paths.insert((cbus.clone(), cpath.clone())) {
                 queue.push_back((cbus, cpath, 1usize));
             }
@@ -1263,7 +1548,7 @@ impl AtspiClient for BusctlAtspiClient {
                 let ifaces = parse_busctl_string_array(&ifaces_raw);
                 if ifaces.iter().any(|i| i == ATSPI_TEXT_IFACE) {
                     let cap_str = MAX_ATSPI_NODE_TEXT_CHARS.to_string();
-                    if let Ok(text_raw) = self
+                    match self
                         .call_a11y_until(
                             &addr_arg,
                             &[
@@ -1279,7 +1564,12 @@ impl AtspiClient for BusctlAtspiClient {
                         )
                         .await
                     {
-                        text = parse_busctl_string(&text_raw).filter(|t| !t.trim().is_empty());
+                        Ok(text_raw) => {
+                            text = parse_busctl_string(&text_raw).filter(|t| !t.trim().is_empty());
+                        }
+                        Err(_) => {
+                            truncated = true;
+                        }
                     }
                 }
             }

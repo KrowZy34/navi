@@ -292,3 +292,301 @@ fn test_atspi_unified_summary_budget_bounds_all_fields_combined() {
         snap.total_summary_chars()
     );
 }
+
+fn write_fake_busctl_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_temp_dir(prefix: &str) -> TempDirGuard {
+    let uniq = format!(
+        "navi_atspi_{prefix}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(uniq);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDirGuard(dir)
+}
+
+#[tokio::test]
+async fn test_busctl_cache_fast_path_hydrates_text_and_skips_passwords_and_hidden_nodes() {
+    use navi::desktop::atspi::{AtspiClient, AtspiInspectOptions, BusctlAtspiClient};
+
+    let tmp = make_temp_dir("cache_hydrate");
+    let violation_file = tmp.0.join("forbidden_gettext_called");
+
+    // AT-SPI2 state bits: SHOWING = 25 (33554432), FOCUSED = 12 (4096), VISIBLE = 30 (1073741824)
+    let showing = 1u32 << 25;
+    let showing_focused = (1u32 << 25) | (1u32 << 12);
+    let visible_only = 1u32 << 30;
+
+    let script = format!(
+        r#"#!/usr/bin/env sh
+args="$*"
+case "$args" in
+  *"org.a11y.Bus GetAddress"*)
+    printf '%s\n' '{{"type":"s","data":["unix:path=/tmp/fake-atspi"]}}'
+    ;;
+  *"org.a11y.atspi.Registry /org/a11y/atspi/accessible/root org.a11y.atspi.Accessible GetChildren"*)
+    printf '%s\n' '{{"type":"a(so)","data":[[[":1.42","/org/a11y/atspi/accessible/root"]]]}}'
+    ;;
+  *"GetConnectionUnixProcessID s :1.42"*)
+    printf '%s\n' '{{"type":"u","data":[4242]}}'
+    ;;
+  *":1.42 /org/a11y/atspi/accessible/root org.freedesktop.DBus.Properties GetAll s org.a11y.atspi.Accessible"*)
+    printf '%s\n' '{{"type":"a{{sv}}","data":[{{"Name":{{"type":"s","data":"gtk-files"}},"Description":{{"type":"s","data":""}},"ChildCount":{{"type":"i","data":1}}}}]}}'
+    ;;
+  *":1.42 /org/a11y/atspi/cache org.a11y.atspi.Cache GetItems"*)
+    printf '%s\n' '{{"type":"a((so)(so)(so)iiassusau)","data":[[
+      [[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/root"],["",""],0,1,["org.a11y.atspi.Accessible"],"gtk-files",75,"",[0,0]],
+      [[":1.42","/org/a11y/atspi/accessible/win1"],[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/root"],0,4,["org.a11y.atspi.Accessible"],"navi — Files",23,"",[{showing},0]],
+      [[":1.42","/org/a11y/atspi/accessible/loc"],[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/win1"],0,0,["org.a11y.atspi.Accessible","org.a11y.atspi.Text"],"Location",79,"",[{showing},0]],
+      [[":1.42","/org/a11y/atspi/accessible/search"],[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/win1"],1,0,["org.a11y.atspi.Accessible","org.a11y.atspi.Text"],"Search",61,"",[{showing_focused},0]],
+      [[":1.42","/org/a11y/atspi/accessible/pwd"],[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/win1"],2,0,["org.a11y.atspi.Accessible","org.a11y.atspi.Text"],"Master Password",40,"",[{showing},0]],
+      [[":1.42","/org/a11y/atspi/accessible/hidden"],[":1.42","/org/a11y/atspi/accessible/root"],[":1.42","/org/a11y/atspi/accessible/win1"],3,0,["org.a11y.atspi.Accessible","org.a11y.atspi.Text"],"Old Location",79,"",[{visible_only},0]]
+    ]]}}'
+    ;;
+  *":1.42 /org/a11y/atspi/accessible/loc org.a11y.atspi.Text GetText"*)
+    printf '%s\n' '{{"type":"s","data":["/home/edward/Proyectos/navi"]}}'
+    ;;
+  *":1.42 /org/a11y/atspi/accessible/search org.a11y.atspi.Text GetText"*)
+    printf '%s\n' '{{"type":"s","data":["Cargo.toml"]}}'
+    ;;
+  *":1.42 /org/a11y/atspi/accessible/pwd org.a11y.atspi.Text GetText"*)
+    echo "pwd" > "{violation}"
+    exit 1
+    ;;
+  *":1.42 /org/a11y/atspi/accessible/hidden org.a11y.atspi.Text GetText"*)
+    echo "hidden" > "{violation}"
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        violation = violation_file.display()
+    );
+
+    let bin = write_fake_busctl_script(&tmp.0, "fake_busctl_cache.sh", &script);
+    let client = BusctlAtspiClient::new().with_busctl_bin(bin.to_string_lossy());
+
+    let snap = client
+        .inspect_pid(4242, Some("gtk-files"), AtspiInspectOptions::default())
+        .await
+        .expect("Cache fast path with Text.GetText hydration must succeed");
+
+    assert_eq!(snap.active_paths, vec!["/home/edward/Proyectos/navi"]);
+    assert_eq!(
+        snap.focused_element.as_deref(),
+        Some("[text] Search: Cargo.toml")
+    );
+    assert!(
+        snap.visible_items
+            .iter()
+            .any(|v| v.contains("[password-text] [REDACTED]"))
+    );
+    assert!(
+        !snap
+            .visible_items
+            .iter()
+            .any(|v| v.contains("Old Location")),
+        "Hidden VISIBLE-only entry must not appear in visible_items"
+    );
+    assert!(
+        !violation_file.exists(),
+        "Text.GetText must NEVER be invoked for password-text or hidden non-showing controls"
+    );
+}
+
+#[tokio::test]
+async fn test_busctl_shared_pid_fails_closed_on_failed_window_name_read_and_duplicate_titles() {
+    use navi::desktop::atspi::{AtspiClient, AtspiInspectOptions, BusctlAtspiClient};
+    use navi::desktop::error::DesktopError;
+
+    let tmp = make_temp_dir("shared_pid_fail_closed");
+
+    // Scenario A: w1 GetAll fails while w2 returns "Alpha — Dolphin". Must NOT treat w2 as unique!
+    let script_failed_read = r#"#!/usr/bin/env sh
+args="$*"
+case "$args" in
+  *"org.a11y.Bus GetAddress"*)
+    printf '%s\n' '{"type":"s","data":["unix:path=/tmp/fake-atspi"]}'
+    ;;
+  *"org.a11y.atspi.Registry /org/a11y/atspi/accessible/root org.a11y.atspi.Accessible GetChildren"*)
+    printf '%s\n' '{"type":"a(so)","data":[[[":1.50","/org/a11y/atspi/accessible/root"]]]}'
+    ;;
+  *"GetConnectionUnixProcessID s :1.50"*)
+    printf '%s\n' '{"type":"u","data":[5050]}'
+    ;;
+  *":1.50 /org/a11y/atspi/accessible/root org.freedesktop.DBus.Properties GetAll s org.a11y.atspi.Accessible"*)
+    printf '%s\n' '{"type":"a{sv}","data":[{"Name":{"type":"s","data":"dolphin"},"Description":{"type":"s","data":""},"ChildCount":{"type":"i","data":2}}]}'
+    ;;
+  *":1.50 /org/a11y/atspi/cache org.a11y.atspi.Cache GetItems"*)
+    exit 1
+    ;;
+  *":1.50 /org/a11y/atspi/accessible/root org.a11y.atspi.Accessible GetChildren"*)
+    printf '%s\n' '{"type":"a(so)","data":[[[":1.50","/org/a11y/atspi/accessible/w1"],[":1.50","/org/a11y/atspi/accessible/w2"]]]}'
+    ;;
+  *":1.50 /org/a11y/atspi/accessible/w1 org.freedesktop.DBus.Properties GetAll"*)
+    exit 1
+    ;;
+  *":1.50 /org/a11y/atspi/accessible/w2 org.freedesktop.DBus.Properties GetAll"*)
+    printf '%s\n' '{"type":"a{sv}","data":[{"Name":{"type":"s","data":"Alpha — Dolphin"},"Description":{"type":"s","data":""},"ChildCount":{"type":"i","data":0}}]}'
+    ;;
+  *"GetState"*)
+    printf '%s\n' '{"type":"au","data":[[33554432,0]]}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+
+    let bin_a = write_fake_busctl_script(&tmp.0, "fake_busctl_failed_name.sh", script_failed_read);
+    let client_a = BusctlAtspiClient::new().with_busctl_bin(bin_a.to_string_lossy());
+    let err_a = client_a
+        .inspect_pid(
+            5050,
+            Some("dolphin"),
+            AtspiInspectOptions {
+                window_title: Some("Alpha — Dolphin".to_string()),
+                shared_pid: true,
+                ..AtspiInspectOptions::default()
+            },
+        )
+        .await
+        .expect_err("Shared-PID lookup MUST fail closed when any candidate window GetAll fails");
+    assert!(matches!(err_a, DesktopError::AtspiUnavailable(_)));
+
+    // Scenario B: both w1 and w2 succeed with duplicate title "Alpha — Dolphin". Must stay ambiguous!
+    let script_dup_titles = script_failed_read.replace(
+        "*\":1.50 /org/a11y/atspi/accessible/w1 org.freedesktop.DBus.Properties GetAll\"*)\n    exit 1",
+        "*\":1.50 /org/a11y/atspi/accessible/w1 org.freedesktop.DBus.Properties GetAll\"*)\n    printf '%s\\n' '{\"type\":\"a{sv}\",\"data\":[{\"Name\":{\"type\":\"s\",\"data\":\"Alpha — Dolphin\"},\"Description\":{\"type\":\"s\",\"data\":\"\"},\"ChildCount\":{\"type\":\"i\",\"data\":0}}]}'",
+    );
+    let bin_b = write_fake_busctl_script(&tmp.0, "fake_busctl_dup_titles.sh", &script_dup_titles);
+    let client_b = BusctlAtspiClient::new().with_busctl_bin(bin_b.to_string_lossy());
+    let err_b = client_b
+        .inspect_pid(
+            5050,
+            Some("dolphin"),
+            AtspiInspectOptions {
+                window_title: Some("Alpha — Dolphin".to_string()),
+                shared_pid: true,
+                ..AtspiInspectOptions::default()
+            },
+        )
+        .await
+        .expect_err("Duplicate titles under shared PID MUST remain ambiguous");
+    assert!(matches!(err_b, DesktopError::AtspiUnavailable(_)));
+}
+
+#[tokio::test]
+async fn test_busctl_top_level_exceeding_child_limit_fails_shared_pid_and_marks_unscoped_truncated()
+{
+    use navi::desktop::atspi::{AtspiClient, AtspiInspectOptions, BusctlAtspiClient};
+    use navi::desktop::error::DesktopError;
+
+    let tmp = make_temp_dir("top_level_over_limit");
+
+    let children_json: String = (1..=41)
+        .map(|i| format!(r#"[":1.60","/org/a11y/atspi/accessible/w{i}"]"#))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let script = format!(
+        r#"#!/usr/bin/env sh
+args="$*"
+case "$args" in
+  *"org.a11y.Bus GetAddress"*)
+    printf '%s\n' '{{"type":"s","data":["unix:path=/tmp/fake-atspi"]}}'
+    ;;
+  *"org.a11y.atspi.Registry /org/a11y/atspi/accessible/root org.a11y.atspi.Accessible GetChildren"*)
+    printf '%s\n' '{{"type":"a(so)","data":[[[":1.60","/org/a11y/atspi/accessible/root"]]]}}'
+    ;;
+  *"GetConnectionUnixProcessID s :1.60"*)
+    printf '%s\n' '{{"type":"u","data":[6060]}}'
+    ;;
+  *":1.60 /org/a11y/atspi/accessible/root org.freedesktop.DBus.Properties GetAll s org.a11y.atspi.Accessible"*)
+    printf '%s\n' '{{"type":"a{{sv}}","data":[{{"Name":{{"type":"s","data":"dolphin"}},"Description":{{"type":"s","data":""}},"ChildCount":{{"type":"i","data":41}}}}]}}'
+    ;;
+  *":1.60 /org/a11y/atspi/cache org.a11y.atspi.Cache GetItems"*)
+    exit 1
+    ;;
+  *":1.60 /org/a11y/atspi/accessible/root org.a11y.atspi.Accessible GetChildren"*)
+    printf '%s\n' '{{"type":"a(so)","data":[[{children_json}]]}}'
+    ;;
+  *"GetRoleName"*)
+    printf '%s\n' '{{"type":"s","data":["frame"]}}'
+    ;;
+  *":1.60 /org/a11y/atspi/accessible/w1 org.freedesktop.DBus.Properties GetAll"*|*":1.60 /org/a11y/atspi/accessible/w41 org.freedesktop.DBus.Properties GetAll"*)
+    printf '%s\n' '{{"type":"a{{sv}}","data":[{{"Name":{{"type":"s","data":"Target — Dolphin"}},"Description":{{"type":"s","data":""}},"ChildCount":{{"type":"i","data":0}}}}]}}'
+    ;;
+  *"org.freedesktop.DBus.Properties GetAll"*)
+    printf '%s\n' '{{"type":"a{{sv}}","data":[{{"Name":{{"type":"s","data":"Other — Dolphin"}},"Description":{{"type":"s","data":""}},"ChildCount":{{"type":"i","data":0}}}}]}}'
+    ;;
+  *"GetState"*)
+    printf '%s\n' '{{"type":"au","data":[[33554432,0]]}}'
+    ;;
+  *"GetInterfaces"*)
+    printf '%s\n' '{{"type":"as","data":[["org.a11y.atspi.Accessible"]]}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+    );
+
+    let bin = write_fake_busctl_script(&tmp.0, "fake_busctl_41_wins.sh", &script);
+    let client = BusctlAtspiClient::new().with_busctl_bin(bin.to_string_lossy());
+
+    // 1. Shared PID with 41 top-level windows (> 40 limit) MUST fail closed instead of dropping w41
+    let err = client
+        .inspect_pid(
+            6060,
+            Some("dolphin"),
+            AtspiInspectOptions {
+                window_title: Some("Target — Dolphin".to_string()),
+                shared_pid: true,
+                ..AtspiInspectOptions::default()
+            },
+        )
+        .await
+        .expect_err("Shared PID with >40 top-level windows MUST return AtspiUnavailable");
+    assert!(matches!(err, DesktopError::AtspiUnavailable(_)));
+
+    // 2. Unscoped (!shared_pid) traversal with 41 top-level windows MUST record truncated = true
+    // even when max_nodes (80) and max_summary_chars (2400) are not exceeded!
+    let snap = client
+        .inspect_pid(
+            6060,
+            Some("dolphin"),
+            AtspiInspectOptions {
+                max_nodes: 80,
+                shared_pid: false,
+                ..AtspiInspectOptions::default()
+            },
+        )
+        .await
+        .expect("Unscoped traversal should succeed while recording truncation");
+    assert_eq!(snap.nodes_visited, 41);
+    assert!(
+        snap.truncated,
+        "Dropping top-level children past MAX_ATSPI_CHILDREN_PER_NODE must set truncated = true"
+    );
+}
