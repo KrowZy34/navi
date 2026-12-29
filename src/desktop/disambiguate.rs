@@ -181,6 +181,8 @@ impl<N: NiriClient, K: KittyClient> TerminalDisambiguator<N, K> {
                                 .first()
                                 .map(|p| p.cmdline.join(" "))
                                 .unwrap_or_default();
+                            let fg_pids: Vec<i32> =
+                                kw.foreground_processes.iter().map(|p| p.pid).collect();
                             summaries.push(KittyTerminalSummary {
                                 niri_window_id: win.id,
                                 niri_pid: win.pid,
@@ -190,6 +192,7 @@ impl<N: NiriClient, K: KittyClient> TerminalDisambiguator<N, K> {
                                 title: kw.title,
                                 cwd: kw.cwd,
                                 foreground_cmd: fg_cmd,
+                                foreground_pids: fg_pids,
                                 is_focused: win.is_focused && kw.is_focused,
                             });
                         }
@@ -205,6 +208,7 @@ impl<N: NiriClient, K: KittyClient> TerminalDisambiguator<N, K> {
                     title: win.title.unwrap_or_default(),
                     cwd: String::new(),
                     foreground_cmd: String::new(),
+                    foreground_pids: Vec::new(),
                     is_focused: win.is_focused,
                 });
             }

@@ -58,7 +58,7 @@ pub fn edit_neovim_buffer_schema() -> ToolDefinition {
                 },
                 "expected_file": {
                     "type": "string",
-                    "description": "Nombre o sufijo esperado del archivo activo como guarda de seguridad"
+                    "description": "Nombre o ruta esperada del archivo activo (obligatorio; usar file_path de read_neovim_buffer o '[No Name]')"
                 },
                 "context": {
                     "type": "string",
@@ -66,10 +66,10 @@ pub fn edit_neovim_buffer_schema() -> ToolDefinition {
                 },
                 "socket_path": {
                     "type": "string",
-                    "description": "Ruta explícita opcional al socket RPC de Neovim"
+                    "description": "Ruta al socket RPC devuelta por read_neovim_buffer para fijar la instancia exacta"
                 }
             },
-            "required": ["start_line", "end_line", "replacement_lines"]
+            "required": ["start_line", "end_line", "replacement_lines", "expected_file"]
         }),
     }
 }
@@ -104,8 +104,9 @@ impl<V: NeovimClient, N: NiriClient, K: KittyClient> NeovimToolHandler<V, N, K> 
                 .map(|c| c.trim().to_lowercase())
                 .filter(|s| !s.is_empty());
 
-            // Extract PIDs from Kitty terminals whose foreground command runs nvim
-            let mut candidates: Vec<(bool, bool, Option<i32>)> = terminals
+            // Extract foreground Neovim process PIDs (not Kitty's own niri_pid) so multiple
+            // Kitty tabs sharing one OS window disambiguate cleanly by context and focus.
+            let mut candidates: Vec<(bool, bool, Vec<i32>)> = terminals
                 .into_iter()
                 .filter(|t| {
                     let cmd_l = t.foreground_cmd.to_lowercase();
@@ -118,14 +119,16 @@ impl<V: NeovimClient, N: NiriClient, K: KittyClient> NeovimToolHandler<V, N, K> 
                             || t.cwd.to_lowercase().contains(q)
                             || t.foreground_cmd.to_lowercase().contains(q)
                     });
-                    (ctx_hit, t.is_focused, t.niri_pid)
+                    (ctx_hit, t.is_focused, t.foreground_pids)
                 })
                 .collect();
 
             candidates.sort_by_key(|(ctx_hit, focused, _)| (!*ctx_hit, !*focused));
-            for (_, _, pid_opt) in candidates {
-                if let Some(pid) = pid_opt {
-                    preferred_pids.push(pid);
+            for (_, _, fg_pids) in candidates {
+                for pid in fg_pids {
+                    if !preferred_pids.contains(&pid) {
+                        preferred_pids.push(pid);
+                    }
                 }
             }
         }
@@ -187,7 +190,14 @@ impl<V: NeovimClient, N: NiriClient, K: KittyClient> NeovimToolHandler<V, N, K> 
                     .ok_or_else(|| "All entries in 'replacement_lines' must be strings".to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let expected_file = val["expected_file"].as_str().map(str::to_string);
+        let expected_file = val["expected_file"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                "Missing required non-empty parameter 'expected_file' (call read_neovim_buffer first to pin target file)".to_string()
+            })?;
         let explicit = val["socket_path"].as_str();
         let context = val["context"].as_str();
 
@@ -200,7 +210,7 @@ impl<V: NeovimClient, N: NiriClient, K: KittyClient> NeovimToolHandler<V, N, K> 
             start_line,
             end_line,
             replacement_lines,
-            expected_file,
+            expected_file: Some(expected_file),
         };
 
         let res = self

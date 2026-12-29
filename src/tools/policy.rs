@@ -662,17 +662,30 @@ impl PolicyEngine {
                     .and_then(|v| v["replacement_lines"].as_array())
                     .map(|a| a.len())
                     .unwrap_or(0);
-                let file_hint = parsed
+                let expected_file = parsed
                     .as_ref()
                     .and_then(|v| v["expected_file"].as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("active buffer");
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (file_hint, risk, reason) = match expected_file {
+                    Some(file) => (
+                        file,
+                        RiskLevel::Medium,
+                        "In-editor Neovim buffer modification requires user confirmation"
+                            .to_string(),
+                    ),
+                    None => (
+                        "missing expected_file",
+                        RiskLevel::High,
+                        "Missing required expected_file guard for Neovim edit (fail-closed)"
+                            .to_string(),
+                    ),
+                };
                 PolicyDecision {
                     level: PolicyLevel::Level2ConfirmRequired,
-                    risk: RiskLevel::Medium,
+                    risk,
                     security: ToolSecurity::Privileged,
-                    reason: "In-editor Neovim buffer modification requires user confirmation"
-                        .to_string(),
+                    reason,
                     command_preview: format!(
                         "Edit {file_hint} lines {start}..{end} ({line_count} replacement lines)"
                     ),

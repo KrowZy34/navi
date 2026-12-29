@@ -102,5 +102,7 @@ pub struct KittyTerminalSummary {
     pub title: String,
     pub cwd: String,
     pub foreground_cmd: String,
+    #[serde(default)]
+    pub foreground_pids: Vec<i32>,
     pub is_focused: bool,
 }

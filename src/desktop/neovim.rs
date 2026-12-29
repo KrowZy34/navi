@@ -457,7 +457,7 @@ pub trait NeovimClient: Send + Sync {
 const READ_ACTIVE_BUFFER_LUA: &str = r#"
 local ctx_arg = ...
 local ctx = tonumber(ctx_arg) or 30
-local buf = 0
+local buf = vim.api.nvim_get_current_buf()
 local file = vim.api.nvim_buf_get_name(buf)
 local ft = vim.bo[buf].filetype or ""
 if ft == "" and vim.filetype and vim.filetype.match then
@@ -502,14 +502,25 @@ local start_arg, end_arg, replacement, expected_file = ...
 local start_line = tonumber(start_arg)
 local end_line = tonumber(end_arg)
 expected_file = expected_file or ""
-local buf = 0
+if expected_file == "" then
+  error("expected_file is required to prevent editing the wrong buffer")
+end
+-- Capture concrete buffer handle before running any OptionSet/autocmds
+local buf = vim.api.nvim_get_current_buf()
 local file = vim.api.nvim_buf_get_name(buf)
-if expected_file ~= "" then
-  local normalized_file = file:gsub("\\", "/")
-  local normalized_expected = expected_file:gsub("\\", "/")
-  if normalized_file ~= normalized_expected and normalized_file:sub(-#normalized_expected) ~= normalized_expected then
-    error("Active buffer '" .. file .. "' does not match expected_file '" .. expected_file .. "'")
-  end
+local normalized_file = file:gsub("\\", "/")
+local normalized_expected = expected_file:gsub("\\", "/")
+local file_matches = false
+if normalized_expected == "[No Name]" then
+  file_matches = (normalized_file == "")
+elseif normalized_file == normalized_expected then
+  file_matches = true
+elseif #normalized_file > #normalized_expected
+  and normalized_file:sub(-(#normalized_expected + 1)) == ("/" .. normalized_expected) then
+  file_matches = true
+end
+if not file_matches then
+  error("Active buffer '" .. file .. "' does not match expected_file '" .. expected_file .. "'")
 end
 local total = vim.api.nvim_buf_line_count(buf)
 if not start_line or not end_line or start_line < 1 or start_line > total + 1 then
@@ -521,8 +532,11 @@ end
 if type(replacement) ~= "table" then
   error("replacement_lines must be an array of strings")
 end
--- Break undo sequence before edit so a single :u reverts the entire Navi change atomically
-vim.cmd("silent! let &undolevels = &undolevels")
+-- Break undo sequence strictly for captured buffer without clobbering global &g:undolevels
+-- or firing OptionSet callbacks (even on Neovim 0.9.x without equality guards).
+vim.api.nvim_buf_call(buf, function()
+  vim.cmd("silent! noautocmd let &g:undolevels = &g:undolevels")
+end)
 vim.api.nvim_buf_set_lines(buf, start_line - 1, end_line, false, replacement)
 return vim.json.encode({
   file_path = file,
@@ -540,7 +554,57 @@ fn is_unix_socket(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_nvim_sockets_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// Parses `<appname>.<pid>.<seq>` socket names (supporting `nvim.12345.0` and custom
+/// `NVIM_APPNAME` prefixes such as `lazyvim.12345.0`).
+pub fn parse_nvim_socket_name(path: &Path) -> Option<(String, i32, u32)> {
+    let name = path.file_name()?.to_str()?;
+    let mut parts = name.split('.');
+    let appname = parts.next()?;
+    let pid_str = parts.next()?;
+    let seq_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if appname.is_empty()
+        || !appname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<i32>().ok().filter(|&p| p > 0)?;
+    let seq = seq_str.parse::<u32>().ok()?;
+    Some((appname.to_string(), pid, seq))
+}
+
+/// Extracts PID from Neovim socket filenames (`nvim.12345.0`, `lazyvim.12345.0`, etc.).
+pub fn extract_nvim_pid(path: &Path) -> Option<i32> {
+    parse_nvim_socket_name(path).map(|(_, pid, _)| pid)
+}
+
+fn is_matching_nvim_socket(
+    path: &Path,
+    inside_nvim_tmp: bool,
+    custom_appname: Option<&str>,
+    preferred_pids: &[i32],
+) -> bool {
+    let Some((appname, pid, _seq)) = parse_nvim_socket_name(path) else {
+        return false;
+    };
+    appname == "nvim"
+        || inside_nvim_tmp
+        || custom_appname.is_some_and(|custom| appname == custom)
+        || preferred_pids.contains(&pid)
+}
+
+fn collect_nvim_sockets_in_dir(
+    dir: &Path,
+    depth: usize,
+    inside_nvim_tmp: bool,
+    custom_appname: Option<&str>,
+    preferred_pids: &[i32],
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -548,20 +612,29 @@ fn collect_nvim_sockets_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>)
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if is_unix_socket(&path) && name_str.starts_with("nvim.") {
+        if is_unix_socket(&path)
+            && is_matching_nvim_socket(&path, inside_nvim_tmp, custom_appname, preferred_pids)
+        {
             out.push(path);
-        } else if depth > 0 && path.is_dir() && (name_str.starts_with("nvim") || depth == 1) {
-            collect_nvim_sockets_in_dir(&path, depth - 1, out);
+        } else if depth > 0
+            && path.is_dir()
+            && (name_str.starts_with("nvim")
+                || custom_appname.is_some_and(|app| name_str.starts_with(app))
+                || inside_nvim_tmp)
+        {
+            let next_inside = inside_nvim_tmp
+                || name_str.starts_with("nvim.")
+                || custom_appname.is_some_and(|app| name_str.starts_with(&format!("{app}.")));
+            collect_nvim_sockets_in_dir(
+                &path,
+                depth - 1,
+                next_inside,
+                custom_appname,
+                preferred_pids,
+                out,
+            );
         }
     }
-}
-
-/// Extracts PID from standard Neovim socket filenames like `nvim.12345.0`.
-pub fn extract_nvim_pid(path: &Path) -> Option<i32> {
-    let name = path.file_name()?.to_str()?;
-    let rest = name.strip_prefix("nvim.")?;
-    let pid_part = rest.split('.').next()?;
-    pid_part.parse::<i32>().ok()
 }
 
 /// Pure-Rust async Unix-socket MessagePack-RPC client for Neovim 0.9+ / 0.12+.
@@ -662,9 +735,12 @@ impl UnixNeovimClient {
             }
         };
 
-        tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| DesktopError::NeovimRpcFailed("Neovim RPC timed out".to_string()))?
+        tokio::time::timeout(self.timeout, fut).await.map_err(|_| {
+            DesktopError::NeovimRpcFailed(
+                "Neovim RPC timed out (mutation status unknown; re-read buffer before retrying)"
+                    .to_string(),
+            )
+        })?
     }
 }
 
@@ -682,9 +758,21 @@ impl NeovimClient for UnixNeovimClient {
             }
         }
 
+        let custom_appname = std::env::var("NVIM_APPNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let mut scanned = Vec::new();
         for dir in &self.search_dirs {
-            collect_nvim_sockets_in_dir(dir, 2, &mut scanned);
+            collect_nvim_sockets_in_dir(
+                dir,
+                2,
+                false,
+                custom_appname.as_deref(),
+                preferred_pids,
+                &mut scanned,
+            );
         }
 
         for p in scanned {
@@ -693,15 +781,16 @@ impl NeovimClient for UnixNeovimClient {
             }
         }
 
-        // Prioritize sockets whose PID matches a Kitty foreground Neovim process, then newest mtime
+        // Prioritize sockets strictly in `preferred_pids` rank order (matching Kitty foreground
+        // Neovim PIDs), falling back to newest mtime.
         found.sort_by(|a, b| {
-            let a_pref = extract_nvim_pid(a)
-                .map(|pid| preferred_pids.contains(&pid))
-                .unwrap_or(false);
-            let b_pref = extract_nvim_pid(b)
-                .map(|pid| preferred_pids.contains(&pid))
-                .unwrap_or(false);
-            b_pref.cmp(&a_pref).then_with(|| {
+            let a_rank = extract_nvim_pid(a)
+                .and_then(|pid| preferred_pids.iter().position(|&p| p == pid))
+                .unwrap_or(usize::MAX);
+            let b_rank = extract_nvim_pid(b)
+                .and_then(|pid| preferred_pids.iter().position(|&p| p == pid))
+                .unwrap_or(usize::MAX);
+            a_rank.cmp(&b_rank).then_with(|| {
                 let a_mt = std::fs::metadata(a).and_then(|m| m.modified()).ok();
                 let b_mt = std::fs::metadata(b).and_then(|m| m.modified()).ok();
                 b_mt.cmp(&a_mt)
@@ -971,9 +1060,14 @@ mod tests {
             Some(24812)
         );
         assert_eq!(
+            extract_nvim_pid(Path::new("/run/user/1000/lazyvim.9001.0")),
+            Some(9001)
+        );
+        assert_eq!(
             extract_nvim_pid(Path::new("/tmp/nvim.edward/abc123/nvim.99.0")),
             Some(99)
         );
         assert_eq!(extract_nvim_pid(Path::new("/tmp/navi.sock")), None);
+        assert_eq!(extract_nvim_pid(Path::new("/tmp/kitty-18240")), None);
     }
 }

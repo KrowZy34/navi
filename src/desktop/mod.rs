@@ -16,7 +16,7 @@ pub use models::{
 pub use neovim::{
     MockNeovimClient, MsgPackValue, NeovimBufferSnapshot, NeovimClient, NeovimDiagnostic,
     NeovimEditResult, NeovimScopedEdit, UnixNeovimClient, decode_msgpack, encode_msgpack,
-    encode_rpc_request, extract_nvim_pid,
+    encode_rpc_request, extract_nvim_pid, parse_nvim_socket_name,
 };
 pub use niri::{CliNiriClient, MockNiriClient, resolve_workspace};
 pub use traits::{KittyClient, NiriClient};
