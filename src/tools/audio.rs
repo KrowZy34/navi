@@ -451,7 +451,7 @@ impl MusicRecognizer for CliMusicRecognizer {
         let capture_complete = pcm_bytes.len() >= target_pcm_bytes;
         let read_failed = read_res.is_err() || matches!(read_res, Ok(Err(_)));
         let exit_status = if capture_complete || read_failed {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             tokio::time::timeout(Duration::from_secs(1), child.wait())
                 .await
                 .ok()
@@ -463,7 +463,7 @@ impl MusicRecognizer for CliMusicRecognizer {
             match tokio::time::timeout_at(wait_until, child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
-                    let _ = child.kill().await;
+                    let _ = child.start_kill();
                     tokio::time::timeout(Duration::from_secs(1), child.wait())
                         .await
                         .ok()

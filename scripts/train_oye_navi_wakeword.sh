@@ -247,6 +247,10 @@ fi
 if [[ ! -d "piper-sample-generator" ]]; then
   git clone "${PIPER_GEN_REPO}" piper-sample-generator
 fi
+if ! git -C piper-sample-generator cat-file -e "${PIPER_GEN_COMMIT}^{commit}" 2>/dev/null; then
+  git -C piper-sample-generator remote set-url origin "${PIPER_GEN_REPO}"
+  git -C piper-sample-generator fetch --unshallow origin 2>/dev/null || git -C piper-sample-generator fetch origin
+fi
 git -C piper-sample-generator checkout -q "${PIPER_GEN_COMMIT}"
 if [[ ! -f "piper-sample-generator/generate_samples.py" ]]; then
   echo "Error: piper-sample-generator/generate_samples.py missing at ${PIPER_GEN_COMMIT} (${PIPER_GEN_REPO})" >&2
