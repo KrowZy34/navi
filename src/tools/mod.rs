@@ -6,6 +6,7 @@ pub mod policy;
 pub mod registry;
 pub mod system;
 pub mod traits;
+pub mod vision;
 
 pub use desktop::DesktopToolHandler;
 pub use error::ToolError;
@@ -18,3 +19,4 @@ pub use policy::{
 };
 pub use registry::{LiveToolRegistry, MockToolRegistry};
 pub use traits::{ToolRegistry, ToolSecurity};
+pub use vision::VisionToolHandler;

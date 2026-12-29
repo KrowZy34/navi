@@ -25,6 +25,11 @@ pub trait NiriClient: Send + Sync {
         name: &str,
         workspace: Option<u64>,
     ) -> impl std::future::Future<Output = Result<(), DesktopError>> + Send;
+    fn screenshot_window(
+        &self,
+        id: Option<u64>,
+        path: &std::path::Path,
+    ) -> impl std::future::Future<Output = Result<(), DesktopError>> + Send;
 }
 
 pub trait KittyClient: Send + Sync {

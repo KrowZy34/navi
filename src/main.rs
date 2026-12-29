@@ -6,6 +6,7 @@ use navi::cognitive::consolidator::SessionConsolidator;
 use navi::cognitive::engine::CognitiveEngine;
 use navi::cognitive::prompt::{PromptBudget, PromptProvider, VaultPromptProvider};
 use navi::cognitive::traits::ToolDefinition;
+use navi::cognitive::vision::OllamaVisionClient;
 use navi::config::{NaviConfig, SttBackend};
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
@@ -33,6 +34,7 @@ use navi::tools::neovim::NeovimToolHandler;
 use navi::tools::policy::{ConfirmationBroker, FsmConfirmationGate, PolicyEngine};
 use navi::tools::registry::LiveToolRegistry;
 use navi::tools::traits::ToolSecurity;
+use navi::tools::vision::VisionToolHandler;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
@@ -388,6 +390,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&disambiguator),
         ));
         tool_registry.register_neovim_tools(nvim_handler);
+    }
+    if let Some(ref vision_model) = config.llm.vision_model
+        && !vision_model.trim().is_empty()
+    {
+        let vision_client = Arc::new(
+            OllamaVisionClient::new(&config.llm.base_url, vision_model.trim())
+                .with_primary_llm(Arc::clone(&llm_lifecycle)),
+        );
+        let vision_handler = Arc::new(VisionToolHandler::new(
+            Arc::clone(&niri_client),
+            vision_client,
+        ));
+        tool_registry.register_vision_tools(vision_handler);
+        info!(
+            "On-demand window vision enabled via '{}' (0 MB idle VRAM)",
+            vision_model.trim()
+        );
     }
 
     // Register natural-language Live conversation mode toggle tool
