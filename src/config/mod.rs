@@ -99,9 +99,7 @@ impl Default for WakeWordConfig {
             embedding_model: PathBuf::from(
                 "~/.local/share/navi/models/wakeword/embedding_model.onnx",
             ),
-            classifier_model: PathBuf::from(
-                "~/.local/share/navi/models/wakeword/hey_mycroft_v0.1.onnx",
-            ),
+            classifier_model: PathBuf::from("~/.local/share/navi/models/wakeword/oye_navi.onnx"),
         }
     }
 }
@@ -518,21 +516,35 @@ impl NaviConfig {
                 "llm.temperature must be within [0.0, 2.0]".to_string(),
             ));
         }
+        if self.llm.provider == LlmProvider::OpenaiCompatible {
+            crate::cognitive::cloud::validate_cloud_base_url(&self.llm.base_url)
+                .map_err(ConfigError::Validation)?;
+        }
         if let Some(ref cloud) = self.llm.cloud_fallback
             && cloud.enabled
-            && (cloud.base_url.trim().is_empty()
-                || cloud.model.trim().is_empty()
-                || cloud.api_key_env.trim().is_empty())
         {
-            return Err(ConfigError::Validation(
-                "llm.cloud_fallback requires non-empty base_url, model, and api_key_env when enabled"
-                    .to_string(),
-            ));
+            if cloud.base_url.trim().is_empty()
+                || cloud.model.trim().is_empty()
+                || cloud.api_key_env.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(
+                    "llm.cloud_fallback requires non-empty base_url, model, and api_key_env when enabled"
+                        .to_string(),
+                ));
+            }
+            crate::cognitive::cloud::validate_cloud_base_url(&cloud.base_url)
+                .map_err(ConfigError::Validation)?;
         }
         if !(self.tts.length_scale.is_finite() && self.tts.length_scale > 0.0) {
             return Err(ConfigError::Validation(
                 "tts.length_scale must be a positive finite number".to_string(),
             ));
+        }
+        if let Some(ref endpoint) = self.tts.rvc_endpoint
+            && !endpoint.trim().is_empty()
+        {
+            crate::synthesis::rvc::validate_rvc_endpoint(endpoint)
+                .map_err(|e| ConfigError::Validation(format!("tts.rvc_endpoint: {e}")))?;
         }
         if self.policy.confirmation_ttl_secs == 0 {
             return Err(ConfigError::Validation(

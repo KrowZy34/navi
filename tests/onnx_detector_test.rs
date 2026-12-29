@@ -146,7 +146,12 @@ fn test_real_openwakeword_3_stage_onnx_pipeline_on_silence() {
     let ww_dir = models_dir.join("wakeword");
     let mel = ww_dir.join("melspectrogram.onnx");
     let emb = ww_dir.join("embedding_model.onnx");
-    let cls = ww_dir.join("hey_mycroft_v0.1.onnx");
+    let custom_cls = ww_dir.join("oye_navi.onnx");
+    let cls = if custom_cls.exists() {
+        custom_cls
+    } else {
+        ww_dir.join("hey_mycroft_v0.1.onnx")
+    };
     if !mel.exists() || !emb.exists() || !cls.exists() {
         return;
     }

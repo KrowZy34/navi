@@ -4,7 +4,7 @@
 
 It is designed to stay at **0 MB GPU VRAM while idle**, warm a local LLM predictively the moment you start speaking, safely control your desktop (Niri, Kitty, Neovim) behind fail-closed interactive confirmations, and grow a persistent memory and evolving personality inside its own **Obsidian vault** (`~/NaviVault`).
 
-> **Status:** Active development — Phase 1 (local voice core & Live mode) complete. Track progress in [GitHub Milestones](https://github.com/KrowZy34/navi/milestones), [Architecture Specification](docs/architecture_spec.md), and [Change Records](docs/changes/README.md).
+> **Status:** v2 architecture Phases 0–4 complete (voice core & Live mode, Niri/Kitty/Neovim + PolicyEngine, Obsidian `NaviVault` FTS5 + evolving personality, on-demand vision, AT-SPI2 inspection, `songrec` music recognition, hybrid cloud fallback, and optional RVC). Track details in [GitHub Milestones](https://github.com/KrowZy34/navi/milestones), [Architecture Specification](docs/architecture_spec.md), and [Change Records](docs/changes/README.md).
 
 ## Key Capabilities & Design Goals
 

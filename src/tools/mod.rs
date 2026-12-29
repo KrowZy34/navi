@@ -1,4 +1,5 @@
 pub mod atspi;
+pub mod audio;
 pub mod desktop;
 pub mod error;
 pub mod memory;
@@ -10,6 +11,7 @@ pub mod traits;
 pub mod vision;
 
 pub use atspi::AtspiToolHandler;
+pub use audio::{CliMusicRecognizer, MockMusicRecognizer, MusicRecognizer, MusicToolHandler};
 pub use desktop::DesktopToolHandler;
 pub use error::ToolError;
 pub use memory::MemoryToolHandler;

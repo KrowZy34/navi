@@ -19,7 +19,9 @@ phrase = "Oye Navi"
 threshold = 0.60
 melspectrogram_model = "~/.local/share/navi/models/wakeword/melspectrogram.onnx"
 embedding_model = "~/.local/share/navi/models/wakeword/embedding_model.onnx"
-classifier_model = "~/.local/share/navi/models/wakeword/hey_mycroft_v0.1.onnx"
+# Train custom oye_navi.onnx via scripts/train_oye_navi_wakeword.sh (see docs/wakeword_training.md),
+# or point temporarily to pretrained hey_mycroft_v0.1.onnx for initial smoke testing.
+classifier_model = "~/.local/share/navi/models/wakeword/oye_navi.onnx"
 
 [vad]
 model_path = "~/.local/share/navi/models/silero_vad.onnx"

@@ -1,0 +1,61 @@
+# Reproducible openWakeWord training config for Navi's custom "Oye Navi" classifier.
+# Compatible with Navi's CPU-only 3-stage OpenWakeWordDetector ([1, 16, 96] embeddings -> ONNX).
+#
+# Run via: ./scripts/train_oye_navi_wakeword.sh (or upload to Google Colab T4).
+
+model_name: "oye_navi"
+
+# Target wake phrase and natural Spanish phonetic variant (kept <= 2s so openWakeWord exports [1, 16, 96])
+target_phrase:
+  - "oye navi"
+  - "oye nabi"
+
+# Adversarial phonetically-similar Spanish phrases to suppress false activations
+custom_negative_phrases:
+  - "oye davi"
+  - "oye mami"
+  - "oye papi"
+  - "oye nene"
+  - "oye javi"
+  - "navi"
+  - "nave"
+  - "naves"
+  - "nadie"
+  - "hola navi"
+  - "oiga"
+
+# Synthetic sample generation (adjust down for quick dry-runs, up for production recall)
+n_samples: 25000
+n_samples_val: 2500
+tts_batch_size: 25
+augmentation_batch_size: 16
+augmentation_rounds: 1
+
+# Relative workspace paths populated by scripts/train_oye_navi_wakeword.sh
+piper_sample_generator_path: "./piper-sample-generator"
+output_dir: "./output"
+rir_paths:
+  - "./mit_rirs"
+background_paths:
+  - "./audioset_16k"
+  - "./fma_small"
+background_paths_duplication_rate:
+  - 1
+  - 1
+
+# Pre-computed openWakeWord negative feature sets (ACAV100M + validation FP set)
+false_positive_validation_data_path: "./openwakeword_features_validation.npy"
+feature_data_files:
+  "ACAV100M_sample": "./openwakeword_features_ACAV100M_2000_hrs_16bit.npy"
+
+batch_n_per_class:
+  "ACAV100M_sample": 1024
+  "adversarial_negative": 50
+  "positive": 50
+
+# Compact CPU-friendly DNN classifier (0 MB GPU VRAM, ~1-3% single-thread CPU in Navi)
+model_type: "dnn"
+layer_size: 32
+steps: 30000
+max_negative_weight: 1500
+target_false_positives_per_hour: 0.2

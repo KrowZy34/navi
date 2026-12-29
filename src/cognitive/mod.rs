@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod consolidator;
 pub mod engine;
 pub mod error;
@@ -5,6 +6,11 @@ pub mod ollama;
 pub mod prompt;
 pub mod traits;
 pub mod vision;
+
+pub use cloud::{
+    ActiveLlmClient, HybridLlmClient, HybridVisionClient, OpenAiCompatLlmClient,
+    validate_cloud_base_url,
+};
 
 pub use consolidator::{
     ConsolidationResult, MAX_CONSOLIDATION_TURNS, MAX_FACTS_PER_SESSION, MAX_LEARNED_TRAITS,

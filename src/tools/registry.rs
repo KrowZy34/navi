@@ -5,6 +5,7 @@ use crate::desktop::atspi::AtspiClient;
 use crate::desktop::neovim::NeovimClient;
 use crate::desktop::traits::{KittyClient, NiriClient};
 use crate::tools::atspi::{AtspiToolHandler, inspect_ui_accessibility_schema};
+use crate::tools::audio::{MusicRecognizer, MusicToolHandler, identify_music_schema};
 use crate::tools::desktop::{
     DesktopToolHandler, execute_terminal_command_schema, focus_window_schema,
     get_focused_window_schema, list_kitty_terminals_schema, list_windows_schema,
@@ -376,6 +377,19 @@ impl LiveToolRegistry {
                 Box::pin(async move { h.inspect_ui_accessibility(&owned).await })
             },
         );
+    }
+
+    /// Registers zero-VRAM music recognition (`identify_music` Level 0: playerctl + songrec/PipeWire).
+    pub fn register_audio_tools<R>(&mut self, handler: Arc<MusicToolHandler<R>>)
+    where
+        R: MusicRecognizer + 'static,
+    {
+        let h = Arc::clone(&handler);
+        self.register_tool(identify_music_schema(), ToolSecurity::Safe, move |args| {
+            let h = Arc::clone(&h);
+            let owned = args.to_string();
+            Box::pin(async move { h.identify_music(&owned).await })
+        });
     }
 }
 
