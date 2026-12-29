@@ -568,6 +568,7 @@ impl PolicyEngine {
             | "list_workspaces"
             | "list_kitty_terminals"
             | "read_terminal_screen"
+            | "read_neovim_buffer"
             | "set_conversation_mode" => PolicyDecision {
                 level: PolicyLevel::Level0ReadOnly,
                 risk: RiskLevel::Low,
@@ -644,6 +645,41 @@ impl PolicyEngine {
                 target: "Niri".to_string(),
                 allowlist_eligible: true,
             },
+
+            // Scoped Neovim edits always require Level 2 confirmation with file + line-range preview
+            "edit_neovim_buffer" => {
+                let parsed = serde_json::from_str::<serde_json::Value>(args).ok();
+                let start = parsed
+                    .as_ref()
+                    .and_then(|v| v["start_line"].as_u64())
+                    .unwrap_or(0);
+                let end = parsed
+                    .as_ref()
+                    .and_then(|v| v["end_line"].as_u64())
+                    .unwrap_or(0);
+                let line_count = parsed
+                    .as_ref()
+                    .and_then(|v| v["replacement_lines"].as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let file_hint = parsed
+                    .as_ref()
+                    .and_then(|v| v["expected_file"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("active buffer");
+                PolicyDecision {
+                    level: PolicyLevel::Level2ConfirmRequired,
+                    risk: RiskLevel::Medium,
+                    security: ToolSecurity::Privileged,
+                    reason: "In-editor Neovim buffer modification requires user confirmation"
+                        .to_string(),
+                    command_preview: format!(
+                        "Edit {file_hint} lines {start}..{end} ({line_count} replacement lines)"
+                    ),
+                    target: format!("Neovim ({file_hint})"),
+                    allowlist_eligible: false,
+                }
+            }
 
             // Shell execution tools: strict fail-closed evaluation
             "execute_terminal_command" | "execute_command" => self.evaluate_terminal_command(args),

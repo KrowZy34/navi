@@ -1,10 +1,14 @@
 use crate::cognitive::traits::ToolDefinition;
+use crate::desktop::neovim::NeovimClient;
 use crate::desktop::traits::{KittyClient, NiriClient};
 use crate::tools::desktop::{
     DesktopToolHandler, execute_terminal_command_schema, focus_window_schema,
     get_focused_window_schema, list_kitty_terminals_schema, list_windows_schema,
     list_workspaces_schema, read_terminal_screen_schema, rename_workspace_schema,
     switch_workspace_schema,
+};
+use crate::tools::neovim::{
+    NeovimToolHandler, edit_neovim_buffer_schema, read_neovim_buffer_schema,
 };
 use crate::tools::policy::{PolicyDecision, PolicyEngine};
 use crate::tools::system::{
@@ -230,6 +234,36 @@ impl LiveToolRegistry {
                 let h = Arc::clone(&h);
                 let owned = args.to_string();
                 Box::pin(async move { h.execute_terminal_command(&owned).await })
+            },
+        );
+    }
+
+    /// Registers Neovim RPC tools (`read_neovim_buffer` Level 0 + `edit_neovim_buffer` Level 2).
+    pub fn register_neovim_tools<V, N, K>(&mut self, handler: Arc<NeovimToolHandler<V, N, K>>)
+    where
+        V: NeovimClient + 'static,
+        N: NiriClient + 'static,
+        K: KittyClient + 'static,
+    {
+        let h = Arc::clone(&handler);
+        self.register_tool(
+            read_neovim_buffer_schema(),
+            ToolSecurity::Safe,
+            move |args| {
+                let h = Arc::clone(&h);
+                let owned = args.to_string();
+                Box::pin(async move { h.read_neovim_buffer(&owned).await })
+            },
+        );
+
+        let h = Arc::clone(&handler);
+        self.register_tool(
+            edit_neovim_buffer_schema(),
+            ToolSecurity::Privileged,
+            move |args| {
+                let h = Arc::clone(&h);
+                let owned = args.to_string();
+                Box::pin(async move { h.edit_neovim_buffer(&owned).await })
             },
         );
     }

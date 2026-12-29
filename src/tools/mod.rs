@@ -1,5 +1,6 @@
 pub mod desktop;
 pub mod error;
+pub mod neovim;
 pub mod policy;
 pub mod registry;
 pub mod system;
@@ -7,6 +8,7 @@ pub mod traits;
 
 pub use desktop::DesktopToolHandler;
 pub use error::ToolError;
+pub use neovim::NeovimToolHandler;
 pub use policy::{
     ConfirmationBroker, ConfirmationGate, ConfirmationOutcome, ConfirmationVerdict,
     FsmConfirmationGate, PendingConfirmation, PolicyDecision, PolicyEngine, PolicyLevel, RiskLevel,
