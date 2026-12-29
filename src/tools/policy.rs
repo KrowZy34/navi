@@ -647,8 +647,8 @@ impl PolicyEngine {
                 allowlist_eligible: true,
             },
 
-            // Level 1 — Append-only/non-overwriting Obsidian vault notes & durable facts
-            "save_note" | "remember_fact" => PolicyDecision {
+            // Level 1 — Append-only/non-overwriting Obsidian vault notes, facts & session consolidation
+            "save_note" | "remember_fact" | "consolidate_session" => PolicyDecision {
                 level: PolicyLevel::Level1Reversible,
                 risk: RiskLevel::Low,
                 security: ToolSecurity::Safe,

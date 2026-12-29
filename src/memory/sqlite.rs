@@ -451,6 +451,54 @@ impl SqliteMemoryStore {
         Ok(count as usize)
     }
 
+    /// Returns up to `limit` most recent conversation turns `(turn_id, ChatMessage)` strictly newer
+    /// than `after_id` for `session`, ordered chronologically ascending.
+    pub fn get_turns_since(
+        &self,
+        session: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, ChatMessage)>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, role, content FROM (
+                    SELECT id, role, content FROM conversation_turns
+                    WHERE session_id = ?1 AND id > ?2
+                    ORDER BY id DESC LIMIT ?3
+                ) ORDER BY id ASC",
+            )
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![session, after_id, limit as i64], |row| {
+                let id: i64 = row.get(0)?;
+                let role: String = row.get(1)?;
+                let content: String = row.get(2)?;
+                let msg = match role.as_str() {
+                    "user" => ChatMessage::user(content),
+                    "assistant" => ChatMessage::assistant(content),
+                    "system" => ChatMessage::system(content),
+                    _ => ChatMessage::tool(content),
+                };
+                Ok((id, msg))
+            })
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut turns = Vec::new();
+        for row in rows {
+            turns.push(row.map_err(|e| MemoryError::StorageError(e.to_string()))?);
+        }
+        Ok(turns)
+    }
+
     /// Returns recorded tool execution audit entries `(tool_name, result, security_level, confirmed)`
     /// ordered by insertion ID.
     pub fn list_tool_executions(&self) -> Result<Vec<(String, String, String, bool)>, MemoryError> {

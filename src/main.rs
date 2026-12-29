@@ -2,7 +2,9 @@ use navi::audio::buffer::AudioRingBuffer;
 use navi::audio::resampler::Resampler;
 use navi::audio::source::{AudioSource, CpalAudioSource, recommended_chunk_size};
 use navi::cognitive::OllamaLlmClient;
+use navi::cognitive::consolidator::SessionConsolidator;
 use navi::cognitive::engine::CognitiveEngine;
+use navi::cognitive::prompt::{PromptBudget, PromptProvider, VaultPromptProvider};
 use navi::cognitive::traits::ToolDefinition;
 use navi::config::{NaviConfig, SttBackend};
 use navi::desktop::disambiguate::TerminalDisambiguator;
@@ -139,15 +141,29 @@ fn spawn_prewarm(
     });
 }
 
-fn spawn_unload(llm: Arc<OllamaLlmClient>, enabled: bool) {
-    if !enabled {
-        return;
-    }
+const DAEMON_SESSION_ID: &str = "daemon_session_active";
+
+fn spawn_live_session_close(
+    llm: Arc<OllamaLlmClient>,
+    consolidator: Arc<SessionConsolidator<OllamaLlmClient>>,
+    session_id: &'static str,
+    unload_enabled: bool,
+) {
     tokio::spawn(async move {
-        if let Err(err) = llm.unload().await {
-            warn!("Failed to unload LLM VRAM: {}", err);
-        } else {
-            info!("LLM unloaded from VRAM (keep_alive=0)");
+        match consolidator.consolidate_session(session_id).await {
+            Ok(Some(res)) => info!(
+                "Live session consolidated (daily={:?}, facts_added={}, traits_added={}, up_to_turn={})",
+                res.daily_path, res.facts_added, res.traits_added, res.consolidated_up_to_turn_id
+            ),
+            Ok(None) => {}
+            Err(err) => warn!("Live session consolidation failed (non-fatal): {}", err),
+        }
+        if unload_enabled {
+            if let Err(err) = llm.unload().await {
+                warn!("Failed to unload LLM VRAM: {}", err);
+            } else {
+                info!("LLM unloaded from VRAM (keep_alive=0)");
+            }
         }
     });
 }
@@ -316,6 +332,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::new(move |ev| ipc_for_gate.broadcast(ev))),
     ));
 
+    let session_consolidator = Arc::new(SessionConsolidator::new(
+        llm_lifecycle.as_ref().clone(),
+        Arc::clone(&navi_vault),
+        Arc::clone(&memory_store),
+    ));
+
     let mut tool_registry = LiveToolRegistry::new().with_policy(policy_engine.clone());
     tool_registry.register_system_tools();
     let memory_handler = Arc::new(MemoryToolHandler::new(
@@ -324,6 +346,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.memory.fts_result_limit,
     ));
     tool_registry.register_memory_tools(memory_handler);
+    tool_registry
+        .register_session_consolidator(Arc::clone(&session_consolidator), DAEMON_SESSION_ID);
     if config.desktop.niri_enabled {
         tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
     }
@@ -380,9 +404,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tool_registry = Arc::new(tool_registry);
     let memory_audit: Arc<dyn MemoryStore> = Arc::clone(&memory_store) as Arc<dyn MemoryStore>;
+    let prompt_budget = PromptBudget::for_num_ctx(config.llm.num_ctx);
+    let prompt_provider: Arc<dyn PromptProvider> = Arc::new(VaultPromptProvider::new(
+        Arc::clone(&navi_vault),
+        Arc::clone(&memory_store),
+        prompt_budget,
+        config.memory.fts_result_limit,
+    ));
     let cognitive_engine = Arc::new(
         CognitiveEngine::new(llm_client, (*tool_registry).clone())
             .with_policy(policy_engine)
+            .with_prompt_provider(prompt_provider)
             .with_confirmation_gate(confirmation_gate)
             .with_memory_audit(memory_audit),
     );
@@ -469,6 +501,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker_cmd = Arc::clone(&confirmation_broker);
     let live_cmd = Arc::clone(&live_mode);
     let llm_cmd = Arc::clone(&llm_lifecycle);
+    let consolidator_cmd = Arc::clone(&session_consolidator);
     let prewarm_cmd = config.llm.prewarm_on_listening;
     let keep_idle_cmd = config.llm.keep_alive_idle.clone();
     let keep_live_cmd = config.llm.keep_alive_live.clone();
@@ -511,7 +544,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if was_live {
-                        spawn_unload(Arc::clone(&llm_cmd), unload_live_cmd);
+                        spawn_live_session_close(
+                            Arc::clone(&llm_cmd),
+                            Arc::clone(&consolidator_cmd),
+                            DAEMON_SESSION_ID,
+                            unload_live_cmd,
+                        );
                     }
                 }
                 IpcCommand::Confirm => {
@@ -569,7 +607,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             State::Idle => Ok(State::Idle),
                             _ => locked.dispatch(Event::Timeout),
                         };
-                        spawn_unload(Arc::clone(&llm_cmd), unload_live_cmd);
+                        spawn_live_session_close(
+                            Arc::clone(&llm_cmd),
+                            Arc::clone(&consolidator_cmd),
+                            DAEMON_SESSION_ID,
+                            unload_live_cmd,
+                        );
                     }
                 }
                 IpcCommand::GetState => {}
@@ -598,6 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker_ingest = Arc::clone(&confirmation_broker);
     let live_ingest = Arc::clone(&live_mode);
     let llm_ingest = Arc::clone(&llm_lifecycle);
+    let consolidator_ingest = Arc::clone(&session_consolidator);
 
     let wake_phrase = config.wakeword.phrase.clone();
     let max_recent_turns = config.memory.max_recent_turns;
@@ -625,7 +669,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut raw_batch = vec![0.0f32; 4096];
         let mut vad_chunk_buffer = Vec::with_capacity(VAD_CHUNK_SIZE * 2);
         let mut accumulator = SpeechAccumulator::default();
-        let session_id = "daemon_session_active";
+        let session_id = DAEMON_SESSION_ID;
         let mut last_state = State::Idle;
         let mut listening_since = Instant::now();
         let mut saw_speech_in_turn = false;
@@ -738,7 +782,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut locked = fsm_ingest.lock().await;
                             let _ = locked.dispatch(Event::Timeout);
                             last_state = State::Idle;
-                            spawn_unload(Arc::clone(&llm_ingest), unload_on_live_exit);
+                            spawn_live_session_close(
+                                Arc::clone(&llm_ingest),
+                                Arc::clone(&consolidator_ingest),
+                                session_id,
+                                unload_on_live_exit,
+                            );
                             break;
                         }
 
@@ -773,8 +822,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let _ = locked.dispatch(Event::Timeout);
                                         last_state = State::Idle;
                                         if was_live {
-                                            spawn_unload(
+                                            spawn_live_session_close(
                                                 Arc::clone(&llm_ingest),
+                                                Arc::clone(&consolidator_ingest),
+                                                session_id,
                                                 unload_on_live_exit,
                                             );
                                         }
@@ -809,6 +860,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let sink_task = Arc::clone(&sink_ingest);
                                     let live_task = Arc::clone(&live_ingest);
                                     let llm_task = Arc::clone(&llm_ingest);
+                                    let consolidator_task = Arc::clone(&consolidator_ingest);
                                     let unload_exit = unload_on_live_exit;
                                     let keep_idle_task = keep_alive_idle.clone();
 
@@ -832,8 +884,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     let mut locked = fsm_task.lock().await;
                                                     let _ = locked.dispatch(Event::Timeout);
                                                     if was_live {
-                                                        spawn_unload(
+                                                        spawn_live_session_close(
                                                             Arc::clone(&llm_task),
+                                                            Arc::clone(&consolidator_task),
+                                                            session_id,
                                                             unload_exit,
                                                         );
                                                     }
@@ -849,8 +903,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     let mut locked = fsm_task.lock().await;
                                                     let _ = locked.dispatch(Event::Timeout);
                                                     if was_live {
-                                                        spawn_unload(
+                                                        spawn_live_session_close(
                                                             Arc::clone(&llm_task),
+                                                            Arc::clone(&consolidator_task),
+                                                            session_id,
                                                             unload_exit,
                                                         );
                                                     }
@@ -979,7 +1035,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let is_live_now = live_task.load(Ordering::SeqCst);
                                         if was_live_before && !is_live_now {
                                             llm_task.set_keep_alive(&keep_idle_task);
-                                            spawn_unload(Arc::clone(&llm_task), unload_exit);
+                                            spawn_live_session_close(
+                                                Arc::clone(&llm_task),
+                                                Arc::clone(&consolidator_task),
+                                                session_id,
+                                                unload_exit,
+                                            );
                                         }
 
                                         let mut locked = fsm_task.lock().await;
@@ -993,7 +1054,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             if is_live_now {
                                                 live_task.store(false, Ordering::SeqCst);
                                                 llm_task.set_keep_alive(&keep_idle_task);
-                                                spawn_unload(Arc::clone(&llm_task), unload_exit);
+                                                spawn_live_session_close(
+                                                    Arc::clone(&llm_task),
+                                                    Arc::clone(&consolidator_task),
+                                                    session_id,
+                                                    unload_exit,
+                                                );
                                             }
                                             let _ = locked.dispatch(Event::Timeout);
                                         }

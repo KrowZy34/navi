@@ -86,6 +86,19 @@ pub fn remember_fact_schema() -> ToolDefinition {
     }
 }
 
+pub fn consolidate_session_schema() -> ToolDefinition {
+    ToolDefinition {
+        name: "consolidate_session".to_string(),
+        description: "Consolida los turnos recientes de la sesión actual en ~/NaviVault/02_Daily, extrae datos duraderos en 01_Memory y actualiza rasgos acotados en 00_Identity/Personality.md"
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {},
+            "required": []
+        }),
+    }
+}
+
 fn parse_optional_tags(val: &serde_json::Value) -> Result<Vec<String>, String> {
     let Some(raw) = val.get("tags") else {
         return Ok(Vec::new());

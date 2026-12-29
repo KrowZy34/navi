@@ -148,6 +148,249 @@ impl NaviVault {
         }
     }
 
+    /// Appends a timestamped session summary to `02_Daily/YYYY-MM-DD.md` without overwriting
+    /// existing entries, returning the vault-relative path.
+    pub fn append_daily_summary(&self, summary: &str) -> Result<String, MemoryError> {
+        let clean_summary = summary.trim();
+        if clean_summary.is_empty() {
+            return Err(MemoryError::VaultError(
+                "Daily summary must not be empty".to_string(),
+            ));
+        }
+
+        let daily_dir = self.root.join(DAILY_DIR);
+        std::fs::create_dir_all(&daily_dir).map_err(|e| {
+            MemoryError::VaultError(format!(
+                "Failed to ensure daily directory '{}': {e}",
+                daily_dir.display()
+            ))
+        })?;
+
+        let date = today_utc_ymd();
+        let time_hm = now_utc_hm();
+        let rel_path = format!("{DAILY_DIR}/{date}.md");
+        let abs_path = daily_dir.join(format!("{date}.md"));
+        let entry_block = format!("## Session ({time_hm} UTC)\n\n{clean_summary}\n");
+
+        if abs_path.exists() {
+            let existing = std::fs::read_to_string(&abs_path).map_err(|e| {
+                MemoryError::VaultError(format!(
+                    "Failed to read daily log '{}': {e}",
+                    abs_path.display()
+                ))
+            })?;
+            let separator = if existing.ends_with("\n\n") {
+                ""
+            } else if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&abs_path)
+                .map_err(|e| {
+                    MemoryError::VaultError(format!(
+                        "Failed to open daily log '{}' for append: {e}",
+                        abs_path.display()
+                    ))
+                })?;
+            file.write_all(format!("{separator}{entry_block}").as_bytes())
+                .map_err(|e| {
+                    MemoryError::VaultError(format!(
+                        "Failed to append daily summary to '{}': {e}",
+                        abs_path.display()
+                    ))
+                })?;
+            return Ok(rel_path);
+        }
+
+        let initial = format!(
+            "---\ntitle: \"Daily Log {date}\"\ndate: {date}\ntags: [daily, session]\n---\n\n# Daily Log — {date}\n\n{entry_block}"
+        );
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&abs_path)
+        {
+            Ok(mut file) => {
+                file.write_all(initial.as_bytes()).map_err(|e| {
+                    MemoryError::VaultError(format!(
+                        "Failed to write daily log '{}': {e}",
+                        abs_path.display()
+                    ))
+                })?;
+                Ok(rel_path)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&abs_path)
+                    .map_err(|e| {
+                        MemoryError::VaultError(format!(
+                            "Failed to open daily log '{}' for append: {e}",
+                            abs_path.display()
+                        ))
+                    })?;
+                file.write_all(format!("\n{entry_block}").as_bytes())
+                    .map_err(|e| {
+                        MemoryError::VaultError(format!(
+                            "Failed to append daily summary to '{}': {e}",
+                            abs_path.display()
+                        ))
+                    })?;
+                Ok(rel_path)
+            }
+            Err(err) => Err(MemoryError::VaultError(format!(
+                "Failed to create daily log '{}': {err}",
+                abs_path.display()
+            ))),
+        }
+    }
+
+    /// Merges bounded, deduplicated traits strictly inside the `## Learned Context` section of
+    /// `00_Identity/Personality.md`, preserving all other user-authored frontmatter and sections.
+    /// Returns `(vault_relative_path, newly_added_count)`.
+    pub fn merge_learned_traits(
+        &self,
+        proposed: &[String],
+        max_traits: usize,
+    ) -> Result<(String, usize), MemoryError> {
+        const PLACEHOLDER: &str = "No consolidated session traits recorded yet.";
+        const MAX_TRAIT_CHARS: usize = 140;
+
+        let cap = max_traits.max(1);
+        let cleaned_proposed: Vec<String> = proposed
+            .iter()
+            .map(|raw| sanitize_trait_line(raw, MAX_TRAIT_CHARS))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if cleaned_proposed.is_empty() {
+            return Ok((PERSONALITY_REL_PATH.to_string(), 0));
+        }
+
+        let path = self.root.join(PERSONALITY_REL_PATH);
+        if !path.exists() {
+            self.bootstrap()?;
+        }
+
+        let current = std::fs::read_to_string(&path).map_err(|e| {
+            MemoryError::VaultError(format!("Failed to read '{}': {e}", path.display()))
+        })?;
+
+        let lines: Vec<&str> = current.lines().collect();
+        let section_start = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case("## Learned Context"));
+
+        let (before_lines, existing_bullets, after_lines): (Vec<String>, Vec<String>, Vec<String>) =
+            if let Some(start_idx) = section_start {
+                let end_idx = lines[start_idx + 1..]
+                    .iter()
+                    .position(|l| l.trim_start().starts_with("## "))
+                    .map(|rel| start_idx + 1 + rel)
+                    .unwrap_or(lines.len());
+
+                let mut bullets = Vec::new();
+                for line in &lines[start_idx + 1..end_idx] {
+                    let trimmed = line.trim();
+                    if let Some(body) = trimmed
+                        .strip_prefix("- ")
+                        .or_else(|| trimmed.strip_prefix("* "))
+                    {
+                        let body = body.trim();
+                        if !body.is_empty() && !body.eq_ignore_ascii_case(PLACEHOLDER) {
+                            bullets.push(body.to_string());
+                        }
+                    }
+                }
+                let before = lines[..start_idx]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let after = lines[end_idx..].iter().map(|s| (*s).to_string()).collect();
+                (before, bullets, after)
+            } else {
+                let before = lines.iter().map(|s| (*s).to_string()).collect();
+                (before, Vec::new(), Vec::new())
+            };
+
+        let mut merged = existing_bullets;
+        let mut added = 0usize;
+        for trait_text in cleaned_proposed {
+            let norm = trait_text.to_lowercase();
+            if !merged.iter().any(|b| b.to_lowercase() == norm) {
+                merged.push(trait_text);
+                added += 1;
+            }
+        }
+
+        if added == 0 {
+            return Ok((PERSONALITY_REL_PATH.to_string(), 0));
+        }
+
+        if merged.len() > cap {
+            let excess = merged.len() - cap;
+            merged.drain(..excess);
+        }
+
+        let mut rebuilt = String::new();
+        let before_trimmed_end = before_lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        for line in &before_lines[..before_trimmed_end] {
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+        }
+        if !rebuilt.is_empty() {
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str("## Learned Context\n");
+        for bullet in &merged {
+            rebuilt.push_str("- ");
+            rebuilt.push_str(bullet);
+            rebuilt.push('\n');
+        }
+        if !after_lines.is_empty() {
+            rebuilt.push('\n');
+            for line in &after_lines {
+                rebuilt.push_str(line);
+                rebuilt.push('\n');
+            }
+        }
+
+        // Atomic write via sibling temp file + rename to prevent partial writes
+        let tmp_name = format!(
+            ".Personality.md.tmp.{}.{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+        std::fs::write(&tmp_path, rebuilt.as_bytes()).map_err(|e| {
+            MemoryError::VaultError(format!(
+                "Failed to write temporary Personality file '{}': {e}",
+                tmp_path.display()
+            ))
+        })?;
+        std::fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            MemoryError::VaultError(format!(
+                "Failed to atomically replace '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        Ok((PERSONALITY_REL_PATH.to_string(), added))
+    }
+
     /// Saves a new voice-dictated Markdown note into `03_Notes/<YYYY-MM-DD>-<slug>.md`
     /// without ever overwriting an existing note, returning its vault-relative path.
     pub fn save_note(
@@ -844,6 +1087,29 @@ pub fn civil_from_unix_secs(secs: i64) -> (i32, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Strips optional leading YAML frontmatter (`--- ... ---`), returning clean Markdown body text.
+pub fn strip_yaml_frontmatter(raw: &str) -> &str {
+    split_frontmatter(raw).1.trim()
+}
+
+fn sanitize_trait_line(raw: &str, max_chars: usize) -> String {
+    let single = sanitize_single_line(raw);
+    let stripped = single.trim_start_matches(['-', '*', '•', ' ']).trim();
+    if stripped.is_empty() || stripped.starts_with('#') || stripped.starts_with("---") {
+        return String::new();
+    }
+    if stripped.chars().count() <= max_chars {
+        stripped.to_string()
+    } else {
+        stripped
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
 /// Returns current UTC date formatted as `YYYY-MM-DD` without external date crate overhead.
 pub fn today_utc_ymd() -> String {
     let secs = SystemTime::now()
@@ -852,6 +1118,18 @@ pub fn today_utc_ymd() -> String {
         .unwrap_or(0);
     let (y, m, d) = civil_from_unix_secs(secs);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Returns current UTC time formatted as `HH:MM`.
+pub fn now_utc_hm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    format!("{hour:02}:{minute:02}")
 }
 
 #[cfg(test)]
