@@ -7,6 +7,7 @@ use navi::cognitive::traits::ToolDefinition;
 use navi::config::{NaviConfig, SttBackend};
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
+use navi::desktop::neovim::UnixNeovimClient;
 use navi::desktop::niri::CliNiriClient;
 use navi::detector::accumulator::SpeechAccumulator;
 use navi::detector::traits::{VadDetector, VadStatus, WakeWordDetector, WakeWordStatus};
@@ -24,6 +25,7 @@ use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
 use navi::tools::desktop::DesktopToolHandler;
+use navi::tools::neovim::NeovimToolHandler;
 use navi::tools::policy::{ConfirmationBroker, FsmConfirmationGate, PolicyEngine};
 use navi::tools::registry::LiveToolRegistry;
 use navi::tools::traits::ToolSecurity;
@@ -284,6 +286,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tool_registry.register_system_tools();
     if config.desktop.niri_enabled {
         tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
+    }
+    if config.desktop.neovim_enabled {
+        let nvim_client = Arc::new(UnixNeovimClient::new());
+        let nvim_handler = Arc::new(NeovimToolHandler::new(
+            nvim_client,
+            Arc::clone(&disambiguator),
+        ));
+        tool_registry.register_neovim_tools(nvim_handler);
     }
 
     // Register natural-language Live conversation mode toggle tool

@@ -1,7 +1,7 @@
 # Change 0007: Fail-Closed 3-Tier PolicyEngine, State::Confirming Gate, SQLite Audit, and Interactive DMS Popover
 
 - **Date:** 2026-12-28
-- **Issue:** Closes `#5` (Phase 2 — Niri 26.04, Kitty/Neovim & PolicyEngine)
+- **Issue / PR:** Closes `#5` · PR `#16` (`579f2ad`)
 
 ## Summary
 Implemented the fail-closed 3-tier `PolicyEngine` defined in `ADR-0003`, wired `CognitiveEngine` to pause on Level 2 actions behind `FsmConfirmationGate` (`State::Confirming` with 20 s TTL), persisted every executed and rejected tool call in SQLite `tool_executions`, added structured confirmation events and initial-state push on new `navi.sock` connections, enabled voice confirmation (`sí`/`dale` vs `no`/`cancelá`) while confirming, and upgraded `assets/dms/NaviWidget.qml` with an interactive confirmation popover.
