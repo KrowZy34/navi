@@ -6,6 +6,7 @@ use crate::tools::desktop::{
     list_workspaces_schema, read_terminal_screen_schema, rename_workspace_schema,
     switch_workspace_schema,
 };
+use crate::tools::policy::{PolicyDecision, PolicyEngine};
 use crate::tools::system::{
     control_media, control_media_schema, control_volume, control_volume_schema, get_current_time,
     get_current_time_schema, get_system_stats, get_system_stats_schema,
@@ -30,21 +31,7 @@ struct RegisteredTool {
     handler: Arc<ToolHandler>,
 }
 
-/// Checks whether a shell command string contains chaining, redirection, or substitution operators.
-fn contains_shell_metacharacters(cmd: &str) -> bool {
-    cmd.contains("&&")
-        || cmd.contains("||")
-        || cmd.contains(';')
-        || cmd.contains('|')
-        || cmd.contains("$(")
-        || cmd.contains('`')
-        || cmd.contains('>')
-        || cmd.contains('<')
-        || cmd.contains('\n')
-        || cmd.contains('\r')
-}
-
-/// Checks whether a command string contains any destructive/privileged keywords.
+/// Checks whether a command string contains any destructive/privileged keywords (used by `MockToolRegistry`).
 fn contains_privileged_tokens(text: &str) -> bool {
     let lower = text.to_lowercase();
     let privileged_tokens = [
@@ -69,12 +56,13 @@ fn contains_privileged_tokens(text: &str) -> bool {
     privileged_tokens.iter().any(|tok| lower.contains(tok))
 }
 
-/// Production deduplicated async tool registry wired to real Niri, Kitty, PipeWire, and OS tools.
+/// Production deduplicated async tool registry wired to real Niri, Kitty, PipeWire, and OS tools
+/// backed by the fail-closed 3-tier `PolicyEngine`.
 #[derive(Clone)]
 pub struct LiveToolRegistry {
     order: Vec<String>,
     tools: HashMap<String, RegisteredTool>,
-    safe_terminal_prefixes: Vec<String>,
+    policy: PolicyEngine,
 }
 
 impl Default for LiveToolRegistry {
@@ -88,21 +76,27 @@ impl LiveToolRegistry {
         Self {
             order: Vec::new(),
             tools: HashMap::new(),
-            safe_terminal_prefixes: vec![
-                "git status".to_string(),
-                "git diff".to_string(),
-                "git log".to_string(),
-                "ls".to_string(),
-                "pwd".to_string(),
-                "cargo test".to_string(),
-                "cargo check".to_string(),
-            ],
+            policy: PolicyEngine::default(),
         }
     }
 
-    pub fn with_safe_terminal_prefixes(mut self, prefixes: Vec<String>) -> Self {
-        self.safe_terminal_prefixes = prefixes;
+    pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
+        self.policy = policy;
         self
+    }
+
+    pub fn with_safe_terminal_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        let ttl = self.policy.confirmation_ttl_secs();
+        self.policy = PolicyEngine::new(prefixes, ttl);
+        self
+    }
+
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
+    pub fn evaluate(&self, name: &str, args: &str) -> PolicyDecision {
+        self.policy.evaluate(name, args)
     }
 
     /// Registers or replaces a synchronous tool handler, deduplicating by tool name.
@@ -239,37 +233,6 @@ impl LiveToolRegistry {
             },
         );
     }
-
-    fn classify_terminal_command(&self, args: &str) -> ToolSecurity {
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) else {
-            return ToolSecurity::Privileged;
-        };
-        let Some(cmd_raw) = parsed["command"].as_str() else {
-            return ToolSecurity::Privileged;
-        };
-        let cmd = cmd_raw.trim();
-        if cmd.is_empty() || contains_shell_metacharacters(cmd) || contains_privileged_tokens(cmd) {
-            return ToolSecurity::Privileged;
-        }
-
-        let cmd_lower = cmd.to_lowercase();
-        let allowed = self.safe_terminal_prefixes.iter().any(|prefix| {
-            let p = prefix.trim().to_lowercase();
-            if p.is_empty() {
-                return false;
-            }
-            cmd_lower == p
-                || cmd_lower
-                    .strip_prefix(&p)
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        });
-
-        if allowed {
-            ToolSecurity::Safe
-        } else {
-            ToolSecurity::Privileged
-        }
-    }
 }
 
 impl ToolRegistry for LiveToolRegistry {
@@ -281,14 +244,24 @@ impl ToolRegistry for LiveToolRegistry {
     }
 
     fn classify(&self, name: &str, args: &str) -> ToolSecurity {
-        if matches!(name, "execute_terminal_command" | "execute_command") {
-            return self.classify_terminal_command(args);
+        if !self.tools.contains_key(name) {
+            return ToolSecurity::Privileged;
         }
-
-        self.tools
+        let policy_sec = self.policy.evaluate(name, args).security;
+        let registered_sec = self
+            .tools
             .get(name)
             .map(|t| t.security)
-            .unwrap_or(ToolSecurity::Privileged)
+            .unwrap_or(ToolSecurity::Privileged);
+        if matches!(name, "execute_terminal_command" | "execute_command") {
+            policy_sec
+        } else if policy_sec == ToolSecurity::Privileged
+            || registered_sec == ToolSecurity::Privileged
+        {
+            ToolSecurity::Privileged
+        } else {
+            ToolSecurity::Safe
+        }
     }
 
     async fn execute(&self, name: &str, args: &str) -> Result<String, String> {
@@ -509,7 +482,18 @@ mod tests {
         });
         assert_eq!(reg.schemas().len(), initial_len);
 
-        // Safe terminal prefix passes, chaining & unknown commands fail closed to Privileged
+        // Unregistered tool fails closed to Privileged
+        assert_eq!(
+            reg.classify("execute_terminal_command", r#"{"command":"git status -s"}"#),
+            ToolSecurity::Privileged
+        );
+
+        // Register terminal tool and verify PolicyEngine allowlist + metacharacter rejection
+        reg.register_tool_sync(
+            execute_terminal_command_schema(),
+            ToolSecurity::Privileged,
+            |_| Ok("ok".to_string()),
+        );
         assert_eq!(
             reg.classify("execute_terminal_command", r#"{"command":"git status -s"}"#),
             ToolSecurity::Safe

@@ -61,6 +61,18 @@ async fn test_ipc_broadcast_on_fsm_transition() {
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
 
+    // 0. Initial state pushed immediately on connect
+    line.clear();
+    buf_reader.read_line(&mut line).await.unwrap();
+    let init_event: IpcEvent = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        init_event,
+        IpcEvent::StateChanged {
+            state: "idle".to_string(),
+            detail: None,
+        }
+    );
+
     // 1. Transition: Idle -> Listening
     {
         let mut locked = fsm_clone.lock().await;
@@ -124,6 +136,9 @@ async fn test_ipc_inbound_trigger_wake_and_get_state() {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
+
+    // Consume pushed initial state
+    buf_reader.read_line(&mut line).await.unwrap();
 
     // Test get_state
     writer
@@ -218,6 +233,9 @@ async fn test_ipc_malformed_json_resilience() {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
+
+    // Consume pushed initial state
+    buf_reader.read_line(&mut line).await.unwrap();
 
     // Send malformed JSON string
     writer.write_all(b"{bad_json_string\n").await.unwrap();

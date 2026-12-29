@@ -24,6 +24,7 @@ use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
 use navi::tools::desktop::DesktopToolHandler;
+use navi::tools::policy::{ConfirmationBroker, FsmConfirmationGate, PolicyEngine};
 use navi::tools::registry::LiveToolRegistry;
 use navi::tools::traits::ToolSecurity;
 use std::sync::Arc;
@@ -261,8 +262,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_keep_alive(&config.llm.keep_alive_idle);
     let llm_lifecycle = Arc::new(llm_client.clone());
 
-    let mut tool_registry = LiveToolRegistry::new()
-        .with_safe_terminal_prefixes(config.policy.safe_terminal_prefixes.clone());
+    // Unix Domain Socket IPC Server (created early so PolicyEngine confirmation gate can broadcast)
+    let ipc_server = Arc::new(match config.daemon.socket_path {
+        Some(ref path) => UnixIpcServer::new(path.clone()),
+        None => UnixIpcServer::with_default_path(),
+    });
+
+    let policy_engine = PolicyEngine::new(
+        config.policy.safe_terminal_prefixes.clone(),
+        config.policy.confirmation_ttl_secs as u64,
+    );
+    let confirmation_broker = Arc::new(ConfirmationBroker::new());
+    let ipc_for_gate = Arc::clone(&ipc_server);
+    let confirmation_gate = Arc::new(FsmConfirmationGate::new(
+        Arc::clone(&fsm),
+        Arc::clone(&confirmation_broker),
+        Some(Arc::new(move |ev| ipc_for_gate.broadcast(ev))),
+    ));
+
+    let mut tool_registry = LiveToolRegistry::new().with_policy(policy_engine.clone());
     tool_registry.register_system_tools();
     if config.desktop.niri_enabled {
         tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
@@ -311,7 +329,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let tool_registry = Arc::new(tool_registry);
-    let cognitive_engine = Arc::new(CognitiveEngine::new(llm_client, (*tool_registry).clone()));
+    let memory_audit: Arc<dyn MemoryStore> = Arc::clone(&memory_store) as Arc<dyn MemoryStore>;
+    let cognitive_engine = Arc::new(
+        CognitiveEngine::new(llm_client, (*tool_registry).clone())
+            .with_policy(policy_engine)
+            .with_confirmation_gate(confirmation_gate)
+            .with_memory_audit(memory_audit),
+    );
 
     // Voice Synthesis & Playback Subsystem (Piper CPU -> NoopVoiceConverter by default, optional RVC)
     let tts_engine = Arc::new(
@@ -387,15 +411,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Unix Domain Socket IPC Server & Inbound Command Handler
-    let ipc_server = Arc::new(match config.daemon.socket_path {
-        Some(ref path) => UnixIpcServer::new(path.clone()),
-        None => UnixIpcServer::with_default_path(),
-    });
+    // Inbound IPC Command Handler
     let (ipc_cmd_tx, mut ipc_cmd_rx) = mpsc::channel::<IpcCommand>(32);
 
     let fsm_cmd = Arc::clone(&fsm);
     let cancel_cmd = Arc::clone(&active_turn_cancel);
+    let broker_cmd = Arc::clone(&confirmation_broker);
     let live_cmd = Arc::clone(&live_mode);
     let llm_cmd = Arc::clone(&llm_lifecycle);
     let prewarm_cmd = config.llm.prewarm_on_listening;
@@ -408,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match cmd {
                 IpcCommand::TriggerWake => {
                     info!("IPC command 'trigger_wake' received");
+                    broker_cmd.cancel_active("trigger_wake_override");
                     cancel_active_turn(&cancel_cmd).await;
                     let mut locked = fsm_cmd.lock().await;
                     if locked.dispatch(Event::WakeWordDetected).is_ok() {
@@ -424,6 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     info!("IPC command 'cancel' received");
                     let was_live = live_cmd.swap(false, Ordering::SeqCst);
                     llm_cmd.set_keep_alive(&keep_idle_cmd);
+                    broker_cmd.cancel_active("ipc_cancel");
                     cancel_active_turn(&cancel_cmd).await;
                     let mut locked = fsm_cmd.lock().await;
                     match locked.state() {
@@ -443,8 +466,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 IpcCommand::Confirm => {
                     info!("IPC command 'confirm' received");
-                    let mut locked = fsm_cmd.lock().await;
-                    let _ = locked.dispatch(Event::Confirmed);
+                    if !broker_cmd.resolve_ipc(None, true, "ipc_confirm") {
+                        let mut locked = fsm_cmd.lock().await;
+                        let _ = locked.dispatch(Event::Confirmed);
+                    }
+                }
+                IpcCommand::ConfirmAction {
+                    action_id,
+                    approved,
+                } => {
+                    info!(
+                        "IPC command 'confirm_action' received (action_id={:?}, approved={})",
+                        action_id, approved
+                    );
+                    if !broker_cmd.resolve_ipc(action_id.as_deref(), approved, "dms_popover") {
+                        let mut locked = fsm_cmd.lock().await;
+                        if locked.state() == State::Confirming {
+                            let ev = if approved {
+                                Event::Confirmed
+                            } else {
+                                Event::Rejected
+                            };
+                            let _ = locked.dispatch(ev);
+                        }
+                    }
                 }
                 IpcCommand::SetLiveMode { enabled } => {
                     info!("IPC command 'set_live_mode' received (enabled={})", enabled);
@@ -465,6 +510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else {
                         llm_cmd.set_keep_alive(&keep_idle_cmd);
+                        broker_cmd.cancel_active("live_mode_disabled");
                         cancel_active_turn(&cancel_cmd).await;
                         let mut locked = fsm_cmd.lock().await;
                         let _ = match locked.state() {
@@ -499,6 +545,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let voice_ingest = Arc::clone(&voice_engine);
     let sink_ingest = Arc::clone(&audio_sink);
     let cancel_ingest = Arc::clone(&active_turn_cancel);
+    let broker_ingest = Arc::clone(&confirmation_broker);
     let live_ingest = Arc::clone(&live_mode);
     let llm_ingest = Arc::clone(&llm_lifecycle);
 
@@ -532,6 +579,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut last_state = State::Idle;
         let mut listening_since = Instant::now();
         let mut saw_speech_in_turn = false;
+        let confirm_stt_in_flight = Arc::new(AtomicBool::new(false));
 
         loop {
             audio_notify.notified().await;
@@ -563,12 +611,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     locked.state()
                 };
 
-                if last_state != State::Listening && current_state == State::Listening {
+                if last_state != current_state
+                    && matches!(current_state, State::Listening | State::Confirming)
+                {
                     accumulator.clear();
                     vad_chunk_buffer.clear();
                     vad_detector.reset();
                     listening_since = Instant::now();
                     saw_speech_in_turn = false;
+                    confirm_stt_in_flight.store(false, Ordering::SeqCst);
                 }
                 last_state = current_state;
 
@@ -764,7 +815,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let prior_history = mem_task
                                             .get_turns(session_id, max_recent_turns)
                                             .unwrap_or_default();
-                                        let _ = mem_task.add_turn(session_id, "user", &transcript);
+                                        let user_turn_id =
+                                            mem_task.add_turn(session_id, "user", &transcript).ok();
 
                                         let was_live_before = live_task.load(Ordering::SeqCst);
 
@@ -780,9 +832,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 _ = turn_cancel_llm.cancelled() => Err(navi::cognitive::CognitiveError::InvalidResponse("cancelled".to_string())),
                                                 res = async {
                                                     if sentence_streaming {
-                                                        cog_stream.process_streaming(&prior_history, &transcript_owned, sentence_tx).await
+                                                        cog_stream
+                                                            .process_streaming_with_turn_id(
+                                                                &prior_history,
+                                                                &transcript_owned,
+                                                                sentence_tx,
+                                                                user_turn_id,
+                                                            )
+                                                            .await
                                                     } else {
-                                                        let full = cog_stream.process(&prior_history, &transcript_owned).await?;
+                                                        let full = cog_stream
+                                                            .process_with_turn_id(
+                                                                &prior_history,
+                                                                &transcript_owned,
+                                                                user_turn_id,
+                                                            )
+                                                            .await?;
                                                         let _ = sentence_tx.send(full.clone()).await;
                                                         Ok(full)
                                                     }
@@ -808,9 +873,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         && !turn_cancel.is_cancelled()
                                                     {
                                                         let mut locked = fsm_task.lock().await;
-                                                        let _ =
-                                                            locked.dispatch(Event::ResponseReady);
-                                                        entered_speaking = true;
+                                                        if locked.state() == State::Thinking
+                                                            && locked
+                                                                .dispatch(Event::ResponseReady)
+                                                                .is_ok()
+                                                        {
+                                                            entered_speaking = true;
+                                                        }
                                                     }
                                                     match sink_task
                                                         .play(audio, turn_cancel.clone())
@@ -889,6 +958,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    State::Confirming => {
+                        // Voice confirmation window paired with DMS interactive popover (fail-closed)
+                        if confirm_stt_in_flight.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        vad_chunk_buffer.extend_from_slice(&samples_16k);
+                        accumulator.push_samples(&samples_16k);
+
+                        while vad_chunk_buffer.len() >= VAD_CHUNK_SIZE {
+                            let mut chunk = [0.0f32; VAD_CHUNK_SIZE];
+                            chunk.copy_from_slice(&vad_chunk_buffer[..VAD_CHUNK_SIZE]);
+                            vad_chunk_buffer.drain(..VAD_CHUNK_SIZE);
+
+                            match vad_detector.process_chunk(&chunk) {
+                                Ok(VadStatus::Speech { .. }) => {
+                                    saw_speech_in_turn = true;
+                                }
+                                Ok(VadStatus::Silence {
+                                    speech_ended: true, ..
+                                }) if saw_speech_in_turn => {
+                                    let speech_samples = accumulator.flush();
+                                    saw_speech_in_turn = false;
+                                    confirm_stt_in_flight.store(true, Ordering::SeqCst);
+                                    let stt_conf = Arc::clone(&stt_ingest);
+                                    let broker_conf = Arc::clone(&broker_ingest);
+                                    let in_flight = Arc::clone(&confirm_stt_in_flight);
+                                    tokio::spawn(async move {
+                                        match stt_conf.transcribe(&speech_samples).await {
+                                            Ok(SttResult::Text(text)) => {
+                                                let verdict = broker_conf.resolve_voice(&text);
+                                                info!(
+                                                    "Voice confirmation transcript '{}' resolved as {:?}",
+                                                    text, verdict
+                                                );
+                                            }
+                                            Ok(SttResult::NoSpeech) => {
+                                                info!(
+                                                    "Confirmation voice window captured no speech; retrying."
+                                                );
+                                                in_flight.store(false, Ordering::SeqCst);
+                                            }
+                                            Err(err) => {
+                                                warn!("Confirmation voice STT failed: {}", err);
+                                                broker_conf.cancel_active("voice_stt_error");
+                                            }
+                                        }
+                                    });
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -901,6 +1023,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    confirmation_broker.cancel_active("daemon_shutdown");
     cancel_active_turn(&active_turn_cancel).await;
     let _ = ipc_server.stop().await;
     let _ = source.stop();

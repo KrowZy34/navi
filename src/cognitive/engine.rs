@@ -1,8 +1,12 @@
 use crate::cognitive::error::CognitiveError;
 use crate::cognitive::traits::{ChatMessage, LlmClient, ToolDefinition};
+use crate::memory::traits::MemoryStore;
+use crate::tools::policy::{
+    ConfirmationGate, ConfirmationOutcome, PendingConfirmation, PolicyEngine, PolicyLevel,
+};
 use crate::tools::traits::{ToolRegistry, ToolSecurity};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_NAVI_SYSTEM_PROMPT: &str = "\
@@ -79,11 +83,35 @@ impl SentenceChunker {
 pub struct CognitiveEngine<L: LlmClient, T: ToolRegistry> {
     llm: L,
     tools: T,
+    policy: PolicyEngine,
+    confirmation_gate: Option<Arc<dyn ConfirmationGate>>,
+    memory_audit: Option<Arc<dyn MemoryStore>>,
 }
 
 impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
     pub fn new(llm: L, tools: T) -> Self {
-        Self { llm, tools }
+        Self {
+            llm,
+            tools,
+            policy: PolicyEngine::default(),
+            confirmation_gate: None,
+            memory_audit: None,
+        }
+    }
+
+    pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_confirmation_gate(mut self, gate: Arc<dyn ConfirmationGate>) -> Self {
+        self.confirmation_gate = Some(gate);
+        self
+    }
+
+    pub fn with_memory_audit(mut self, memory: Arc<dyn MemoryStore>) -> Self {
+        self.memory_audit = Some(memory);
+        self
     }
 
     pub fn llm(&self) -> &L {
@@ -96,7 +124,17 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
         history: &[ChatMessage],
         user_input: &str,
     ) -> Result<String, CognitiveError> {
-        self.run_loop(history, user_input, None).await
+        self.run_loop(history, user_input, None, None).await
+    }
+
+    /// Evaluates dialogue context with an associated SQLite `turn_id` for tool audit correlation.
+    pub async fn process_with_turn_id(
+        &self,
+        history: &[ChatMessage],
+        user_input: &str,
+        turn_id: Option<i64>,
+    ) -> Result<String, CognitiveError> {
+        self.run_loop(history, user_input, None, turn_id).await
     }
 
     /// Streams speakable sentences into `sentence_tx` as tokens arrive from the LLM while still
@@ -107,7 +145,34 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
         user_input: &str,
         sentence_tx: mpsc::Sender<String>,
     ) -> Result<String, CognitiveError> {
-        self.run_loop(history, user_input, Some(sentence_tx)).await
+        self.run_loop(history, user_input, Some(sentence_tx), None)
+            .await
+    }
+
+    /// Streams speakable sentences while linking all tool execution audits to `turn_id`.
+    pub async fn process_streaming_with_turn_id(
+        &self,
+        history: &[ChatMessage],
+        user_input: &str,
+        sentence_tx: mpsc::Sender<String>,
+        turn_id: Option<i64>,
+    ) -> Result<String, CognitiveError> {
+        self.run_loop(history, user_input, Some(sentence_tx), turn_id)
+            .await
+    }
+
+    fn record_audit(
+        &self,
+        turn_id: Option<i64>,
+        tool: &str,
+        args: &str,
+        out: &str,
+        sec: ToolSecurity,
+        confirmed: bool,
+    ) {
+        if let Some(ref mem) = self.memory_audit {
+            let _ = mem.log_tool(turn_id, tool, args, out, sec, confirmed);
+        }
     }
 
     async fn run_loop(
@@ -115,6 +180,7 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
         history: &[ChatMessage],
         user_input: &str,
         sentence_tx: Option<mpsc::Sender<String>>,
+        turn_id: Option<i64>,
     ) -> Result<String, CognitiveError> {
         let mut messages = Vec::with_capacity(history.len() + 3);
 
@@ -171,20 +237,101 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
                 messages.push(ChatMessage::assistant_tool_calls(tool_calls.clone()));
 
                 for call in tool_calls {
-                    let sec = self.tools.classify(&call.name, &call.arguments);
-                    let result_str = match sec {
-                        ToolSecurity::Safe => {
-                            match self.tools.execute(&call.name, &call.arguments).await {
-                                Ok(out) => out,
-                                Err(e) => format!("Error ejecutando herramienta: {}", e),
+                    let decision = self.policy.evaluate(&call.name, &call.arguments);
+                    let registry_sec = self.tools.classify(&call.name, &call.arguments);
+                    let requires_confirm = decision.level == PolicyLevel::Level2ConfirmRequired
+                        || registry_sec == ToolSecurity::Privileged;
+
+                    let result_str = if !requires_confirm {
+                        let out = match self.tools.execute(&call.name, &call.arguments).await {
+                            Ok(out) => out,
+                            Err(e) => format!("Error ejecutando herramienta: {}", e),
+                        };
+                        self.record_audit(
+                            turn_id,
+                            &call.name,
+                            &call.arguments,
+                            &out,
+                            ToolSecurity::Safe,
+                            false,
+                        );
+                        out
+                    } else if let Some(ref gate) = self.confirmation_gate {
+                        let pending = PendingConfirmation::new(
+                            &call.name,
+                            &call.arguments,
+                            &decision,
+                            self.policy.confirmation_ttl_secs(),
+                        );
+                        match gate.request_confirmation(pending).await {
+                            ConfirmationOutcome::Approved { .. } => {
+                                let out =
+                                    match self.tools.execute(&call.name, &call.arguments).await {
+                                        Ok(out) => out,
+                                        Err(e) => format!("Error ejecutando herramienta: {}", e),
+                                    };
+                                self.record_audit(
+                                    turn_id,
+                                    &call.name,
+                                    &call.arguments,
+                                    &out,
+                                    ToolSecurity::Privileged,
+                                    true,
+                                );
+                                out
+                            }
+                            ConfirmationOutcome::Rejected { reason } => {
+                                let audit_out = format!("Rejected: {reason}");
+                                self.record_audit(
+                                    turn_id,
+                                    &call.name,
+                                    &call.arguments,
+                                    &audit_out,
+                                    ToolSecurity::Privileged,
+                                    false,
+                                );
+                                let msg = format!(
+                                    "Acción '{}' cancelada por seguridad.",
+                                    decision.command_preview
+                                );
+                                if let Some(ref tx) = sentence_tx {
+                                    let _ = tx.send(msg.clone()).await;
+                                }
+                                return Ok(msg);
+                            }
+                            ConfirmationOutcome::TimedOut => {
+                                self.record_audit(
+                                    turn_id,
+                                    &call.name,
+                                    &call.arguments,
+                                    "Timed out (fail-closed)",
+                                    ToolSecurity::Privileged,
+                                    false,
+                                );
+                                let msg = format!(
+                                    "Confirmación expirada; acción '{}' cancelada por seguridad.",
+                                    decision.command_preview
+                                );
+                                if let Some(ref tx) = sentence_tx {
+                                    let _ = tx.send(msg.clone()).await;
+                                }
+                                return Ok(msg);
                             }
                         }
-                        ToolSecurity::Privileged => {
-                            format!(
-                                "[Acción privilegiada requerida para '{}': requiere confirmación del usuario]",
-                                call.name
-                            )
-                        }
+                    } else {
+                        let out = format!(
+                            "[Acción privilegiada requerida para '{}': requiere confirmación del usuario]",
+                            call.name
+                        );
+                        self.record_audit(
+                            turn_id,
+                            &call.name,
+                            &call.arguments,
+                            &out,
+                            ToolSecurity::Privileged,
+                            false,
+                        );
+                        out
                     };
 
                     messages.push(ChatMessage::tool_with_id(call.id, result_str));

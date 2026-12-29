@@ -39,6 +39,7 @@ pub struct UnixIpcServer {
     is_running: Arc<AtomicBool>,
     client_count: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<IpcEvent>,
+    pending_confirmation: Arc<std::sync::Mutex<Option<IpcEvent>>>,
     shutdown_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
@@ -50,6 +51,7 @@ impl UnixIpcServer {
             is_running: Arc::new(AtomicBool::new(false)),
             client_count: Arc::new(AtomicUsize::new(0)),
             event_tx,
+            pending_confirmation: Arc::new(std::sync::Mutex::new(None)),
             shutdown_tx: Arc::new(Mutex::new(None)),
         }
     }
@@ -66,8 +68,17 @@ impl UnixIpcServer {
         self.event_tx.clone()
     }
 
-    /// Broadcasts an IPC event to all connected clients.
+    /// Broadcasts an IPC event to all connected clients and caches active confirmation payloads
+    /// so newly connected widgets immediately receive pending approval prompts.
     pub fn broadcast(&self, event: IpcEvent) {
+        if let Ok(mut pending) = self.pending_confirmation.lock() {
+            match &event {
+                IpcEvent::ConfirmationRequested { .. } => *pending = Some(event.clone()),
+                IpcEvent::ConfirmationResolved { .. } => *pending = None,
+                IpcEvent::StateChanged { state, .. } if state != "confirming" => *pending = None,
+                _ => {}
+            }
+        }
         let _ = self.event_tx.send(event);
     }
 
@@ -133,6 +144,7 @@ impl UnixIpcServer {
 
         let client_count = Arc::clone(&self.client_count);
         let event_tx = self.event_tx.clone();
+        let pending_confirmation = Arc::clone(&self.pending_confirmation);
         let is_running = Arc::clone(&self.is_running);
         let socket_path = self.socket_path.clone();
 
@@ -151,9 +163,13 @@ impl UnixIpcServer {
                                 let cmd_tx = command_tx.clone();
                                 let state_fn = Arc::clone(&current_state_fn);
                                 let event_rx = event_tx.subscribe();
+                                let initial_pending = pending_confirmation
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
 
                                 tokio::spawn(async move {
-                                    handle_client(stream, cmd_tx, state_fn, event_rx).await;
+                                    handle_client(stream, cmd_tx, state_fn, event_rx, initial_pending).await;
                                     count_clone.fetch_sub(1, Ordering::SeqCst);
                                 });
                             }
@@ -206,10 +222,31 @@ async fn handle_client(
     command_tx: mpsc::Sender<IpcCommand>,
     current_state_fn: Arc<dyn Fn() -> State + Send + Sync>,
     mut event_rx: broadcast::Receiver<IpcEvent>,
+    initial_pending: Option<IpcEvent>,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
+
+    // Push current daemon state immediately on connect so newly attached widgets synchronize.
+    let initial_state = IpcEvent::StateChanged {
+        state: format!("{:?}", current_state_fn()).to_lowercase(),
+        detail: None,
+    };
+    if let Ok(mut json) = serde_json::to_string(&initial_state) {
+        json.push('\n');
+        if writer.write_all(json.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    if let Some(pending_ev) = initial_pending
+        && let Ok(mut json) = serde_json::to_string(&pending_ev)
+    {
+        json.push('\n');
+        if writer.write_all(json.as_bytes()).await.is_err() {
+            return;
+        }
+    }
 
     loop {
         line.clear();
@@ -438,17 +475,27 @@ mod tests {
         assert!(server.is_running());
         assert!(tmp_socket.exists());
 
-        // Connect client
+        // Connect client and consume pushed initial state event
         let stream = UnixStream::connect(&tmp_socket).await.unwrap();
         let (reader, mut writer) = stream.into_split();
         let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.unwrap();
+        let init_ev: IpcEvent = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(
+            init_ev,
+            IpcEvent::StateChanged {
+                state: "idle".to_string(),
+                detail: None
+            }
+        );
 
         // Test GetState command
         writer
             .write_all(b"{\"command\":\"get_state\"}\n")
             .await
             .unwrap();
-        let mut line = String::new();
+        line.clear();
         buf_reader.read_line(&mut line).await.unwrap();
         let resp: IpcResponse = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(
@@ -514,10 +561,12 @@ mod tests {
         let stream = UnixStream::connect(&tmp_socket).await.unwrap();
         let (reader, mut writer) = stream.into_split();
         let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.unwrap(); // initial state_changed push
 
         // Send invalid JSON
         writer.write_all(b"{not_valid_json}\n").await.unwrap();
-        let mut line = String::new();
+        line.clear();
         buf_reader.read_line(&mut line).await.unwrap();
         let resp: IpcResponse = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(

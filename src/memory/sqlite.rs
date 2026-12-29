@@ -61,6 +61,35 @@ impl SqliteMemoryStore {
 
         Ok(())
     }
+
+    /// Returns recorded tool execution audit entries `(tool_name, result, security_level, confirmed)`
+    /// ordered by insertion ID.
+    pub fn list_tool_executions(&self) -> Result<Vec<(String, String, String, bool)>, MemoryError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT tool_name, result, security_level, confirmed
+                 FROM tool_executions
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut audits = Vec::new();
+        for row in rows {
+            audits.push(row.map_err(|e| MemoryError::StorageError(e.to_string()))?);
+        }
+        Ok(audits)
+    }
 }
 
 impl MemoryStore for SqliteMemoryStore {

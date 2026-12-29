@@ -10,4 +10,5 @@ Every milestone and pull request in **Navi** is documented in its own Markdown r
 | [0003](0003-voice-pipeline-and-live-mode.md) | Async Whisper STT, Ollama Pre-Warming, Sentence-Streaming Piper, and Live Mode | `#3` / PR `#14` (`f1b89b7`) | Merged | 2026-12-09 |
 | [0004](0004-silence-ort-startup-logs.md) | Silence Verbose ONNX Runtime Startup Logs by Default | Live smoke test polish | Merged | 2026-12-09 |
 | [0005](0005-readme-minimal-status.md) | Replace Duplicated README Phase Checklist with Single-Line Status Pointer | Docs hygiene | Merged | 2026-12-10 |
-| [0006](0006-live-tool-registry-niri-kitty.md) | LiveToolRegistry, Niri 26.04 IPC Workspaces, PID-Matched Kitty Remote, and Phase 1 Fixes | `#4` | In Review | 2026-12-22 |
+| [0006](0006-live-tool-registry-niri-kitty.md) | LiveToolRegistry, Niri 26.04 IPC Workspaces, PID-Matched Kitty Remote, and Phase 1 Fixes | `#4` / PR `#15` (`386c9c3`) | Merged | 2026-12-22 |
+| [0007](0007-policy-engine-confirming-dms.md) | Fail-Closed 3-Tier PolicyEngine, State::Confirming Gate, SQLite Audit, and DMS Popover | `#5` | In Review | 2026-12-28 |
