@@ -18,6 +18,7 @@ use navi::fsm::state::{Event, State};
 use navi::ipc::{IpcCommand, UnixIpcServer};
 use navi::memory::sqlite::SqliteMemoryStore;
 use navi::memory::traits::MemoryStore;
+use navi::memory::vault::NaviVault;
 use navi::playback::{AudioSink, CpalAudioSink, PlaybackStatus};
 use navi::stt::traits::{SttEngine, SttResult};
 use navi::stt::{WhisperCliSttEngine, WhisperHttpSttEngine};
@@ -25,6 +26,7 @@ use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
 use navi::tools::desktop::DesktopToolHandler;
+use navi::tools::memory::MemoryToolHandler;
 use navi::tools::neovim::NeovimToolHandler;
 use navi::tools::policy::{ConfirmationBroker, FsmConfirmationGate, PolicyEngine};
 use navi::tools::registry::LiveToolRegistry;
@@ -236,6 +238,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|_| SqliteMemoryStore::in_memory().unwrap()),
     );
 
+    // Bootstrap ~/NaviVault (non-overwriting) and run initial incremental FTS5 sync (0 MB VRAM)
+    let navi_vault = Arc::new(NaviVault::new(config.memory.vault_path.clone()));
+    match navi_vault.bootstrap() {
+        Ok(report) => {
+            if !report.created_dirs.is_empty() || report.created_personality {
+                info!(
+                    "Bootstrapped NaviVault at '{}' (created_dirs={:?}, created_personality={})",
+                    report.root.display(),
+                    report.created_dirs,
+                    report.created_personality
+                );
+            }
+            let sync_start = Instant::now();
+            match memory_store.sync_vault(&navi_vault) {
+                Ok(sync) => info!(
+                    "Synced NaviVault FTS5 index in {} ms (added={}, updated={}, removed={}, unchanged={})",
+                    sync_start.elapsed().as_millis(),
+                    sync.added,
+                    sync.updated,
+                    sync.removed,
+                    sync.unchanged
+                ),
+                Err(err) => warn!("Initial NaviVault FTS5 sync failed (non-fatal): {}", err),
+            }
+        }
+        Err(err) => warn!(
+            "Could not bootstrap NaviVault at '{}' (non-fatal): {}",
+            config.memory.vault_path.display(),
+            err
+        ),
+    }
+
     let stt_engine = Arc::new(match config.stt.backend {
         SttBackend::WhisperCli => ActiveStt::Cli(WhisperCliSttEngine::new(
             &config.stt.binary_path,
@@ -284,6 +318,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tool_registry = LiveToolRegistry::new().with_policy(policy_engine.clone());
     tool_registry.register_system_tools();
+    let memory_handler = Arc::new(MemoryToolHandler::new(
+        Arc::clone(&navi_vault),
+        Arc::clone(&memory_store),
+        config.memory.fts_result_limit,
+    ));
+    tool_registry.register_memory_tools(memory_handler);
     if config.desktop.niri_enabled {
         tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
     }

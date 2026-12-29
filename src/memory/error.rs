@@ -7,4 +7,7 @@ pub enum MemoryError {
 
     #[error("Database storage error: {0}")]
     StorageError(String),
+
+    #[error("Vault filesystem error: {0}")]
+    VaultError(String),
 }

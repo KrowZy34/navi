@@ -569,6 +569,7 @@ impl PolicyEngine {
             | "list_kitty_terminals"
             | "read_terminal_screen"
             | "read_neovim_buffer"
+            | "search_memory"
             | "set_conversation_mode" => PolicyDecision {
                 level: PolicyLevel::Level0ReadOnly,
                 risk: RiskLevel::Low,
@@ -643,6 +644,17 @@ impl PolicyEngine {
                 reason: "Reversible Niri desktop navigation action".to_string(),
                 command_preview: format!("{tool_name}({args})"),
                 target: "Niri".to_string(),
+                allowlist_eligible: true,
+            },
+
+            // Level 1 — Append-only/non-overwriting Obsidian vault notes & durable facts
+            "save_note" | "remember_fact" => PolicyDecision {
+                level: PolicyLevel::Level1Reversible,
+                risk: RiskLevel::Low,
+                security: ToolSecurity::Safe,
+                reason: "Reversible non-destructive NaviVault memory write".to_string(),
+                command_preview: format!("{tool_name}({args})"),
+                target: "NaviVault".to_string(),
                 allowlist_eligible: true,
             },
 
