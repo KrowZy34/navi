@@ -570,6 +570,7 @@ impl PolicyEngine {
             | "read_terminal_screen"
             | "read_neovim_buffer"
             | "search_memory"
+            | "inspect_ui_accessibility"
             | "inspect_window_visual"
             | "analyze_local_video"
             | "set_conversation_mode" => PolicyDecision {

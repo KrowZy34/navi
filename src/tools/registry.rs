@@ -1,8 +1,10 @@
 use crate::cognitive::consolidator::SessionConsolidator;
 use crate::cognitive::traits::{LlmClient, ToolDefinition};
 use crate::cognitive::vision::VisionClient;
+use crate::desktop::atspi::AtspiClient;
 use crate::desktop::neovim::NeovimClient;
 use crate::desktop::traits::{KittyClient, NiriClient};
+use crate::tools::atspi::{AtspiToolHandler, inspect_ui_accessibility_schema};
 use crate::tools::desktop::{
     DesktopToolHandler, execute_terminal_command_schema, focus_window_schema,
     get_focused_window_schema, list_kitty_terminals_schema, list_windows_schema,
@@ -354,6 +356,24 @@ impl LiveToolRegistry {
                 let h = Arc::clone(&h);
                 let owned = args.to_string();
                 Box::pin(async move { h.analyze_local_video(&owned).await })
+            },
+        );
+    }
+
+    /// Registers zero-VRAM Linux AT-SPI2 UI inspection (`inspect_ui_accessibility` Level 0).
+    pub fn register_atspi_tools<N, A>(&mut self, handler: Arc<AtspiToolHandler<N, A>>)
+    where
+        N: NiriClient + 'static,
+        A: AtspiClient + 'static,
+    {
+        let h = Arc::clone(&handler);
+        self.register_tool(
+            inspect_ui_accessibility_schema(),
+            ToolSecurity::Safe,
+            move |args| {
+                let h = Arc::clone(&h);
+                let owned = args.to_string();
+                Box::pin(async move { h.inspect_ui_accessibility(&owned).await })
             },
         );
     }
