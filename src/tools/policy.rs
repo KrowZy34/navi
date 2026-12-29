@@ -570,6 +570,8 @@ impl PolicyEngine {
             | "read_terminal_screen"
             | "read_neovim_buffer"
             | "search_memory"
+            | "inspect_window_visual"
+            | "analyze_local_video"
             | "set_conversation_mode" => PolicyDecision {
                 level: PolicyLevel::Level0ReadOnly,
                 risk: RiskLevel::Low,

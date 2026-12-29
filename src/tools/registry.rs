@@ -1,5 +1,6 @@
 use crate::cognitive::consolidator::SessionConsolidator;
 use crate::cognitive::traits::{LlmClient, ToolDefinition};
+use crate::cognitive::vision::VisionClient;
 use crate::desktop::neovim::NeovimClient;
 use crate::desktop::traits::{KittyClient, NiriClient};
 use crate::tools::desktop::{
@@ -21,6 +22,9 @@ use crate::tools::system::{
     get_current_time_schema, get_system_stats, get_system_stats_schema,
 };
 use crate::tools::traits::{ToolRegistry, ToolSecurity};
+use crate::tools::vision::{
+    VisionToolHandler, analyze_local_video_schema, inspect_window_visual_schema,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -321,6 +325,35 @@ impl LiveToolRegistry {
                         Err(e) => Err(format!("No se pudo consolidar la sesión: {e}")),
                     }
                 })
+            },
+        );
+    }
+
+    /// Registers on-demand multimodal vision tools (`inspect_window_visual` and `analyze_local_video`).
+    pub fn register_vision_tools<N, V>(&mut self, handler: Arc<VisionToolHandler<N, V>>)
+    where
+        N: NiriClient + 'static,
+        V: VisionClient + 'static,
+    {
+        let h = Arc::clone(&handler);
+        self.register_tool(
+            inspect_window_visual_schema(),
+            ToolSecurity::Safe,
+            move |args| {
+                let h = Arc::clone(&h);
+                let owned = args.to_string();
+                Box::pin(async move { h.inspect_window_visual(&owned).await })
+            },
+        );
+
+        let h = Arc::clone(&handler);
+        self.register_tool(
+            analyze_local_video_schema(),
+            ToolSecurity::Safe,
+            move |args| {
+                let h = Arc::clone(&h);
+                let owned = args.to_string();
+                Box::pin(async move { h.analyze_local_video(&owned).await })
             },
         );
     }

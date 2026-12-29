@@ -1,7 +1,44 @@
 use crate::desktop::error::DesktopError;
 use crate::desktop::models::{NiriWindow, NiriWorkspace, WorkspaceMatch};
 use crate::desktop::traits::NiriClient;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// Minimal valid 1x1 opaque PNG (signature + IHDR + IDAT + IEND) used by `MockNiriClient`.
+pub const MINIMAL_VALID_PNG_1X1: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+const PNG_IEND_TRAILER: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn png_file_complete(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 24 {
+        return false;
+    }
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() || header != MINIMAL_VALID_PNG_1X1[..8] {
+        return false;
+    }
+    if file.seek(SeekFrom::End(-12)).is_err() {
+        return false;
+    }
+    let mut trailer = [0u8; 12];
+    file.read_exact(&mut trailer).is_ok() && trailer == PNG_IEND_TRAILER
+}
 
 /// Resolves a workspace query using Niri 26.04's 3-tier hierarchy:
 /// 1. Explicit workspace `name` (exact case-insensitive match first, then substring).
@@ -226,6 +263,58 @@ impl NiriClient for CliNiriClient {
 
         Ok(())
     }
+
+    async fn screenshot_window(&self, id: Option<u64>, path: &Path) -> Result<(), DesktopError> {
+        if !path.is_absolute() {
+            return Err(DesktopError::NiriIpcFailed(format!(
+                "Screenshot path '{}' must be absolute",
+                path.display()
+            )));
+        }
+
+        let path_str = path.to_string_lossy().to_string();
+        let mut cmd = tokio::process::Command::new("niri");
+        cmd.args([
+            "msg",
+            "action",
+            "screenshot-window",
+            "--write-to-disk",
+            "true",
+            "--path",
+            &path_str,
+        ]);
+        if let Some(win_id) = id {
+            cmd.args(["--id", &win_id.to_string()]);
+        }
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| DesktopError::NiriIpcFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(win_id) = id
+                && stderr.to_lowercase().contains("not found")
+            {
+                return Err(DesktopError::WindowNotFound(win_id));
+            }
+            return Err(DesktopError::NiriIpcFailed(stderr.to_string()));
+        }
+
+        // Niri writes the PNG asynchronously after IPC acknowledgment; wait briefly for complete IEND.
+        for _ in 0..60 {
+            if png_file_complete(path) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        Err(DesktopError::NiriIpcFailed(format!(
+            "Timed out waiting for Niri screenshot PNG at '{}'",
+            path.display()
+        )))
+    }
 }
 
 pub struct MockNiriClient {
@@ -235,6 +324,8 @@ pub struct MockNiriClient {
     switched_workspaces: Mutex<Vec<u64>>,
     focused_workspace_names: Mutex<Vec<String>>,
     renamed_workspaces: Mutex<Vec<(String, Option<u64>)>>,
+    captured_screenshots: Mutex<Vec<(Option<u64>, PathBuf)>>,
+    screenshot_bytes: Mutex<Vec<u8>>,
     fail_next: Mutex<Option<DesktopError>>,
 }
 
@@ -253,6 +344,8 @@ impl MockNiriClient {
             switched_workspaces: Mutex::new(Vec::new()),
             focused_workspace_names: Mutex::new(Vec::new()),
             renamed_workspaces: Mutex::new(Vec::new()),
+            captured_screenshots: Mutex::new(Vec::new()),
+            screenshot_bytes: Mutex::new(MINIMAL_VALID_PNG_1X1.to_vec()),
             fail_next: Mutex::new(None),
         }
     }
@@ -270,6 +363,14 @@ impl MockNiriClient {
             workspaces: Mutex::new(workspaces),
             ..Self::new()
         }
+    }
+
+    pub fn set_screenshot_bytes(&self, png_bytes: Vec<u8>) {
+        *self.screenshot_bytes.lock().unwrap() = png_bytes;
+    }
+
+    pub fn captured_screenshots(&self) -> Vec<(Option<u64>, PathBuf)> {
+        self.captured_screenshots.lock().unwrap().clone()
     }
 
     pub fn set_fail_next(&self, error: DesktopError) {
@@ -370,6 +471,33 @@ impl NiriClient for MockNiriClient {
             .lock()
             .unwrap()
             .push((name.to_string(), workspace));
+        Ok(())
+    }
+
+    async fn screenshot_window(&self, id: Option<u64>, path: &Path) -> Result<(), DesktopError> {
+        if let Some(err) = self.fail_next.lock().unwrap().take() {
+            return Err(err);
+        }
+        if !path.is_absolute() {
+            return Err(DesktopError::NiriIpcFailed(format!(
+                "Screenshot path '{}' must be absolute",
+                path.display()
+            )));
+        }
+        if let Some(win_id) = id {
+            let windows = self.windows.lock().unwrap();
+            if !windows.is_empty() && !windows.iter().any(|w| w.id == win_id) {
+                return Err(DesktopError::WindowNotFound(win_id));
+            }
+        }
+        let bytes = self.screenshot_bytes.lock().unwrap().clone();
+        std::fs::write(path, bytes).map_err(|e| {
+            DesktopError::NiriIpcFailed(format!("Mock screenshot write failed: {e}"))
+        })?;
+        self.captured_screenshots
+            .lock()
+            .unwrap()
+            .push((id, path.to_path_buf()));
         Ok(())
     }
 }
