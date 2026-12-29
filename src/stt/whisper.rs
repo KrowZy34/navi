@@ -7,17 +7,40 @@ use std::time::Duration;
 
 static TEMP_WAV_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `true` if a Whisper transcript represents silence or non-speech markers.
+/// Returns `true` if a Whisper transcript represents silence or non-speech markers
+/// (including parenthesized/bracketed annotations like `(Portuguesa)`, `(Música)`, `[BLANK_AUDIO]`).
 pub fn is_blank_transcript(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "[blank_audio]" | "(silencio)" | "[silencio]" | "(música)" | "[música]" | "[silence]"
-    )
+
+    // Check if the entire transcript consists solely of Whisper non-speech markers:
+    // (...), [...], *...*, or ♪...♪ (possibly repeated and separated by whitespace).
+    let mut rest = trimmed;
+    let mut saw_marker = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let close = match rest.chars().next() {
+            Some('(') => ')',
+            Some('[') => ']',
+            Some('*') => '*',
+            Some('♪') => '♪',
+            _ => return false,
+        };
+        let open_len = rest.chars().next().map_or(0, char::len_utf8);
+        let after_open = &rest[open_len..];
+        let Some(end_idx) = after_open.find(close) else {
+            return false;
+        };
+        saw_marker = true;
+        rest = &after_open[end_idx + close.len_utf8()..];
+    }
+
+    saw_marker
 }
 
 /// Encodes 16 kHz mono `f32` PCM (`[-1.0, 1.0]`) into a standard 16-bit PCM WAV byte vector.
@@ -373,6 +396,11 @@ mod tests {
         assert!(is_blank_transcript("   "));
         assert!(is_blank_transcript("[BLANK_AUDIO]"));
         assert!(is_blank_transcript("(silencio)"));
+        assert!(is_blank_transcript("(Portuguesa)"));
+        assert!(is_blank_transcript("[Risas] (Música)"));
+        assert!(is_blank_transcript("♪ música ♪"));
         assert!(!is_blank_transcript("Hola Navi"));
+        assert!(!is_blank_transcript("Hola (prueba)"));
+        assert!(!is_blank_transcript("(Hola) cómo estás"));
     }
 }
