@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_VISION_MAX_DIM: u32 = 1024;
-pub const DEFAULT_VIDEO_FRAME_MAX_DIM: u32 = 768;
+/// 512 px cap keeps 4 square frames at ~1024 Qwen3-VL visual tokens (safely inside `num_ctx = 2048`).
+pub const DEFAULT_VIDEO_FRAME_MAX_DIM: u32 = 512;
 pub const DEFAULT_VISION_NUM_CTX: u32 = 2048;
 pub const MAX_VISION_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const RESIZE_TRIGGER_BYTES: usize = 1_500_000;
@@ -141,13 +142,14 @@ pub async fn prepare_image_for_vision(
         return Err("Captured screenshot file is empty".to_string());
     }
 
-    let needs_resize = png_dimensions(&raw).is_some_and(|(w, h)| w > max_dim || h > max_dim)
-        || raw.len() > RESIZE_TRIGGER_BYTES;
+    let orig_dims = png_dimensions(&raw);
+    let exceeds_dim = orig_dims.is_some_and(|(w, h)| w > max_dim || h > max_dim);
+    let needs_resize = exceeds_dim || raw.len() > RESIZE_TRIGGER_BYTES;
 
     if needs_resize {
         let resized_path = work_dir.join("resized.jpg");
         let scale_filter = format!(
-            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
         );
         let file_input = format!("file:{}", src_path.to_string_lossy());
         let mut cmd = tokio::process::Command::new(ffmpeg_bin);
@@ -176,6 +178,13 @@ pub async fn prepare_image_for_vision(
             && resized_bytes.len() <= MAX_VISION_IMAGE_BYTES
         {
             return Ok(resized_bytes);
+        }
+
+        if exceeds_dim {
+            let (w, h) = orig_dims.unwrap_or((0, 0));
+            return Err(format!(
+                "Screenshot dimensions ({w}x{h}) exceed max_dim ({max_dim}) and ffmpeg downscaling failed"
+            ));
         }
     }
 
@@ -271,12 +280,15 @@ pub async fn extract_video_keyframes(
         .filter(|d| d.is_finite() && *d > 0.2);
 
     let fps_expr = match duration_secs {
-        Some(dur) if dur > 1.0 => format!("fps={:.4}", ((cap as f64) / dur).clamp(0.05, 2.0)),
-        _ => "fps=1".to_string(),
+        Some(dur) if dur > 1.0 => format!(
+            "fps={:.4}:eof_action=pass",
+            ((cap as f64) / dur).clamp(0.05, 2.0)
+        ),
+        _ => "fps=1:eof_action=pass".to_string(),
     };
 
     let vf = format!(
-        "{fps_expr},scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        "{fps_expr},scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
     );
     let pattern = work_dir.join("frame_%02d.jpg");
 
@@ -497,6 +509,7 @@ pub struct MockVisionClient {
     responses: Mutex<Vec<Result<String, CognitiveError>>>,
     seen_calls: Mutex<Vec<(String, Vec<String>)>>,
     unload_count: AtomicUsize,
+    delay: Mutex<Option<Duration>>,
 }
 
 impl MockVisionClient {
@@ -505,6 +518,7 @@ impl MockVisionClient {
             responses: Mutex::new(vec![Ok(text.into())]),
             seen_calls: Mutex::new(Vec::new()),
             unload_count: AtomicUsize::new(0),
+            delay: Mutex::new(None),
         }
     }
 
@@ -513,7 +527,13 @@ impl MockVisionClient {
             responses: Mutex::new(vec![Err(err)]),
             seen_calls: Mutex::new(Vec::new()),
             unload_count: AtomicUsize::new(0),
+            delay: Mutex::new(None),
         }
+    }
+
+    pub fn with_delay(self, delay: Duration) -> Self {
+        *self.delay.lock().unwrap() = Some(delay);
+        self
     }
 
     pub fn seen_calls(&self) -> Vec<(String, Vec<String>)> {
@@ -535,6 +555,10 @@ impl VisionClient for MockVisionClient {
             .lock()
             .unwrap()
             .push((prompt.to_string(), images_base64.to_vec()));
+        let maybe_delay = *self.delay.lock().unwrap();
+        if let Some(delay) = maybe_delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut queue = self.responses.lock().unwrap();
         if !queue.is_empty() {
             queue.remove(0)

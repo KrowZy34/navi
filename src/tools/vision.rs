@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub fn inspect_window_visual_schema() -> ToolDefinition {
     ToolDefinition {
         name: "inspect_window_visual".to_string(),
-        description: "Captura bajo demanda una ventana de Niri (app GTK, Dolphin, navegador, juego, PDF) y la analiza con el modelo de visión local sin dejar imágenes ni VRAM retenidos"
+        description: "Captura bajo demanda una ventana de Niri (app GTK, Dolphin, navegador, juego, PDF) y la analiza con el modelo de visión local sin dejar imágenes ni VRAM retenidos (nota: screenshot-window en Niri 26.04 también actualiza el portapapeles)"
             .to_string(),
         parameters: json!({
             "type": "object",
@@ -23,7 +23,8 @@ pub fn inspect_window_visual_schema() -> ToolDefinition {
                 },
                 "window_id": {
                     "type": "integer",
-                    "description": "ID numérico opcional de la ventana en Niri (por defecto la ventana enfocada)"
+                    "minimum": 0,
+                    "description": "ID numérico no negativo opcional de la ventana en Niri (por defecto la ventana enfocada)"
                 },
                 "window_query": {
                     "type": "string",
@@ -61,9 +62,51 @@ pub fn analyze_local_video_schema() -> ToolDefinition {
     }
 }
 
+/// RAII guard ensuring `VisionClient::unload()` is dispatched even if the caller drops/cancels
+/// the async inference future mid-flight (e.g., voice barge-in during a visual turn).
+struct VisionUnloadGuard<V: VisionClient + 'static> {
+    vision: Option<Arc<V>>,
+}
+
+impl<V: VisionClient + 'static> VisionUnloadGuard<V> {
+    fn arm(vision: Arc<V>) -> Self {
+        Self {
+            vision: Some(vision),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.vision = None;
+    }
+}
+
+impl<V: VisionClient + 'static> Drop for VisionUnloadGuard<V> {
+    fn drop(&mut self) {
+        if let Some(vision) = self.vision.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = vision.unload().await;
+            });
+        }
+    }
+}
+
+fn parse_optional_window_id(val: &serde_json::Value) -> Result<Option<u64>, String> {
+    let Some(raw) = val.get("window_id") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    raw.as_u64()
+        .map(Some)
+        .ok_or_else(|| "Parameter 'window_id' must be a non-negative integer".to_string())
+}
+
 /// On-demand multimodal tool handler capturing Niri windows or local video keyframes,
 /// running single-turn VLM inference, evicting VRAM, and deleting all temp files via RAII.
-pub struct VisionToolHandler<N: NiriClient, V: VisionClient> {
+pub struct VisionToolHandler<N: NiriClient, V: VisionClient + 'static> {
     niri: Arc<N>,
     vision: Arc<V>,
     max_dim: u32,
@@ -72,7 +115,7 @@ pub struct VisionToolHandler<N: NiriClient, V: VisionClient> {
     ffprobe_bin: String,
 }
 
-impl<N: NiriClient, V: VisionClient> VisionToolHandler<N, V> {
+impl<N: NiriClient, V: VisionClient + 'static> VisionToolHandler<N, V> {
     pub fn new(niri: Arc<N>, vision: Arc<V>) -> Self {
         Self {
             niri,
@@ -147,7 +190,7 @@ impl<N: NiriClient, V: VisionClient> VisionToolHandler<N, V> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required non-empty parameter 'question'".to_string())?;
-        let window_id = val["window_id"].as_u64();
+        let window_id = parse_optional_window_id(&val)?;
         let window_query = val["window_query"].as_str();
 
         let windows = self.niri.list_windows().await.unwrap_or_default();
@@ -179,8 +222,10 @@ impl<N: NiriClient, V: VisionClient> VisionToolHandler<N, V> {
         };
         let prompt = format!("{window_ctx}Pregunta del usuario: {question}");
 
+        let mut unload_guard = VisionUnloadGuard::arm(Arc::clone(&self.vision));
         let inference_res = self.vision.analyze_images(&prompt, &[image_b64]).await;
-        // Always evict vision model VRAM (even on inference error) to keep 4 GB GPU clean.
+        // Disarm drop-spawn and await explicit VRAM eviction synchronously on normal/error completion.
+        unload_guard.disarm();
         let _ = self.vision.unload().await;
         // Explicit drop deletes TempWorkDir immediately before returning.
         drop(work_dir);
@@ -231,7 +276,9 @@ impl<N: NiriClient, V: VisionClient> VisionToolHandler<N, V> {
             question
         );
 
+        let mut unload_guard = VisionUnloadGuard::arm(Arc::clone(&self.vision));
         let inference_res = self.vision.analyze_images(&prompt, &encoded).await;
+        unload_guard.disarm();
         let _ = self.vision.unload().await;
         drop(work_dir);
 
