@@ -19,4 +19,10 @@ pub enum DesktopError {
 
     #[error("Failed to spawn Kitty instance: {0}")]
     SpawnFailed(String),
+
+    #[error("Neovim RPC error: {0}")]
+    NeovimRpcFailed(String),
+
+    #[error("No active Neovim RPC socket found: {0}")]
+    NeovimNotFound(String),
 }
