@@ -15,4 +15,5 @@ Every milestone and pull request in **Navi** is documented in its own Markdown r
 | [0008](0008-neovim-rpc-buffer-and-undoable-edits.md) | Native Neovim MsgPack-RPC Client, Buffer Inspection, and Undoable Scoped Edits | `#6` / PR `#17` (`a19c045`) | Merged | 2026-12-28 |
 | [0009](0009-navivault-obsidian-and-sqlite-fts5.md) | Obsidian NaviVault Bootstrap, Incremental SQLite FTS5 Indexer, and Memory Tools | `#7` / PR `#18` (`7e8de2b`) | Merged | 2026-12-28 |
 | [0010](0010-dynamic-prompt-provider-and-consolidation.md) | Dynamic PromptProvider, Token Budget Enforcement, and Session Consolidation | `#8` / PR `#19` (`b1bb1b3`) | Merged | 2026-12-28 |
-| [0011](0011-on-demand-window-vision.md) | On-Demand Niri Window Vision (`qwen3-vl:2b`) and Local Video Keyframe Analysis | `#9` | In Review | 2026-12-28 |
+| [0011](0011-on-demand-window-vision.md) | On-Demand Niri Window Vision (`qwen3-vl:2b`) and Local Video Keyframe Analysis | `#9` / PR `#20` (`963909c`) | Merged | 2026-12-28 |
+| [0012](0012-atspi2-ui-tree-inspection.md) | Zero-VRAM AT-SPI2 UI Tree Inspection for GTK and Qt/Dolphin Apps | `#10` | In Review | 2026-12-28 |

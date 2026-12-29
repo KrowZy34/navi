@@ -25,4 +25,10 @@ pub enum DesktopError {
 
     #[error("No active Neovim RPC socket found: {0}")]
     NeovimNotFound(String),
+
+    #[error("AT-SPI2 accessibility unavailable for target window: {0}")]
+    AtspiUnavailable(String),
+
+    #[error("AT-SPI2 inspection error: {0}")]
+    AtspiFailed(String),
 }

@@ -8,6 +8,7 @@ use navi::cognitive::prompt::{PromptBudget, PromptProvider, VaultPromptProvider}
 use navi::cognitive::traits::ToolDefinition;
 use navi::cognitive::vision::OllamaVisionClient;
 use navi::config::{NaviConfig, SttBackend};
+use navi::desktop::atspi::BusctlAtspiClient;
 use navi::desktop::disambiguate::TerminalDisambiguator;
 use navi::desktop::kitty::CliKittyClient;
 use navi::desktop::neovim::UnixNeovimClient;
@@ -28,6 +29,7 @@ use navi::stt::{WhisperCliSttEngine, WhisperHttpSttEngine};
 use navi::synthesis::error::SynthesisError;
 use navi::synthesis::traits::{AudioBuffer, VoiceConverter};
 use navi::synthesis::{NoopVoiceConverter, PiperTtsEngine, RvcConverter, VoiceSynthesisEngine};
+use navi::tools::atspi::AtspiToolHandler;
 use navi::tools::desktop::DesktopToolHandler;
 use navi::tools::memory::MemoryToolHandler;
 use navi::tools::neovim::NeovimToolHandler;
@@ -382,6 +384,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .register_session_consolidator(Arc::clone(&session_consolidator), DAEMON_SESSION_ID);
     if config.desktop.niri_enabled {
         tool_registry.register_desktop_tools(Arc::clone(&desktop_handler));
+        let atspi_client = Arc::new(BusctlAtspiClient::new());
+        let atspi_handler = Arc::new(AtspiToolHandler::new(
+            Arc::clone(&niri_client),
+            atspi_client,
+        ));
+        tool_registry.register_atspi_tools(atspi_handler);
     }
     if config.desktop.neovim_enabled {
         let nvim_client = Arc::new(UnixNeovimClient::new());
