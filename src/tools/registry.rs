@@ -7,6 +7,9 @@ use crate::tools::desktop::{
     list_workspaces_schema, read_terminal_screen_schema, rename_workspace_schema,
     switch_workspace_schema,
 };
+use crate::tools::memory::{
+    MemoryToolHandler, remember_fact_schema, save_note_schema, search_memory_schema,
+};
 use crate::tools::neovim::{
     NeovimToolHandler, edit_neovim_buffer_schema, read_neovim_buffer_schema,
 };
@@ -266,6 +269,24 @@ impl LiveToolRegistry {
                 Box::pin(async move { h.edit_neovim_buffer(&owned).await })
             },
         );
+    }
+
+    /// Registers Obsidian NaviVault + SQLite FTS5 memory tools (`search_memory`, `save_note`, `remember_fact`).
+    pub fn register_memory_tools(&mut self, handler: Arc<MemoryToolHandler>) {
+        let h = Arc::clone(&handler);
+        self.register_tool_sync(search_memory_schema(), ToolSecurity::Safe, move |args| {
+            h.search_memory(args)
+        });
+
+        let h = Arc::clone(&handler);
+        self.register_tool_sync(save_note_schema(), ToolSecurity::Safe, move |args| {
+            h.save_note(args)
+        });
+
+        let h = Arc::clone(&handler);
+        self.register_tool_sync(remember_fact_schema(), ToolSecurity::Safe, move |args| {
+            h.remember_fact(args)
+        });
     }
 }
 
