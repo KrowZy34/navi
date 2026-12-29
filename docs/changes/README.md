@@ -13,4 +13,5 @@ Every milestone and pull request in **Navi** is documented in its own Markdown r
 | [0006](0006-live-tool-registry-niri-kitty.md) | LiveToolRegistry, Niri 26.04 IPC Workspaces, PID-Matched Kitty Remote, and Phase 1 Fixes | `#4` / PR `#15` (`386c9c3`) | Merged | 2026-12-22 |
 | [0007](0007-policy-engine-confirming-dms.md) | Fail-Closed 3-Tier PolicyEngine, State::Confirming Gate, SQLite Audit, and DMS Popover | `#5` / PR `#16` (`579f2ad`) | Merged | 2026-12-28 |
 | [0008](0008-neovim-rpc-buffer-and-undoable-edits.md) | Native Neovim MsgPack-RPC Client, Buffer Inspection, and Undoable Scoped Edits | `#6` / PR `#17` (`a19c045`) | Merged | 2026-12-28 |
-| [0009](0009-navivault-obsidian-and-sqlite-fts5.md) | Obsidian NaviVault Bootstrap, Incremental SQLite FTS5 Indexer, and Memory Tools | `#7` | In Review | 2026-12-28 |
+| [0009](0009-navivault-obsidian-and-sqlite-fts5.md) | Obsidian NaviVault Bootstrap, Incremental SQLite FTS5 Indexer, and Memory Tools | `#7` / PR `#18` (`7e8de2b`) | Merged | 2026-12-28 |
+| [0010](0010-dynamic-prompt-provider-and-consolidation.md) | Dynamic PromptProvider, Token Budget Enforcement, and Session Consolidation | `#8` | In Review | 2026-12-28 |

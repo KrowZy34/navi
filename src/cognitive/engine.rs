@@ -1,4 +1,5 @@
 use crate::cognitive::error::CognitiveError;
+use crate::cognitive::prompt::{PromptProvider, StaticPromptProvider};
 use crate::cognitive::traits::{ChatMessage, LlmClient, ToolDefinition};
 use crate::memory::traits::MemoryStore;
 use crate::tools::policy::{
@@ -84,6 +85,7 @@ pub struct CognitiveEngine<L: LlmClient, T: ToolRegistry> {
     llm: L,
     tools: T,
     policy: PolicyEngine,
+    prompt_provider: Arc<dyn PromptProvider>,
     confirmation_gate: Option<Arc<dyn ConfirmationGate>>,
     memory_audit: Option<Arc<dyn MemoryStore>>,
 }
@@ -94,6 +96,7 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
             llm,
             tools,
             policy: PolicyEngine::default(),
+            prompt_provider: Arc::new(StaticPromptProvider::default()),
             confirmation_gate: None,
             memory_audit: None,
         }
@@ -101,6 +104,11 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
 
     pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_prompt_provider(mut self, provider: Arc<dyn PromptProvider>) -> Self {
+        self.prompt_provider = provider;
         self
     }
 
@@ -184,8 +192,9 @@ impl<L: LlmClient, T: ToolRegistry> CognitiveEngine<L, T> {
     ) -> Result<String, CognitiveError> {
         let mut messages = Vec::with_capacity(history.len() + 3);
 
-        // REQ-COG-001: Base companion prompt injection
-        messages.push(ChatMessage::system(DEFAULT_NAVI_SYSTEM_PROMPT));
+        // REQ-COG-001: Dynamic companion prompt injection (base rules + Personality.md + top-K FTS5)
+        let system_prompt = self.prompt_provider.build_system_prompt(user_input);
+        messages.push(ChatMessage::system(system_prompt));
 
         // Multi-turn context (prior turns only; caller must fetch history BEFORE storing current turn)
         messages.extend_from_slice(history);

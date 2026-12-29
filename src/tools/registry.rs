@@ -1,4 +1,5 @@
-use crate::cognitive::traits::ToolDefinition;
+use crate::cognitive::consolidator::SessionConsolidator;
+use crate::cognitive::traits::{LlmClient, ToolDefinition};
 use crate::desktop::neovim::NeovimClient;
 use crate::desktop::traits::{KittyClient, NiriClient};
 use crate::tools::desktop::{
@@ -8,7 +9,8 @@ use crate::tools::desktop::{
     switch_workspace_schema,
 };
 use crate::tools::memory::{
-    MemoryToolHandler, remember_fact_schema, save_note_schema, search_memory_schema,
+    MemoryToolHandler, consolidate_session_schema, remember_fact_schema, save_note_schema,
+    search_memory_schema,
 };
 use crate::tools::neovim::{
     NeovimToolHandler, edit_neovim_buffer_schema, read_neovim_buffer_schema,
@@ -287,6 +289,40 @@ impl LiveToolRegistry {
         self.register_tool_sync(remember_fact_schema(), ToolSecurity::Safe, move |args| {
             h.remember_fact(args)
         });
+    }
+
+    /// Registers the on-demand `consolidate_session` tool backed by `SessionConsolidator`.
+    pub fn register_session_consolidator<L>(
+        &mut self,
+        consolidator: Arc<SessionConsolidator<L>>,
+        session_id: impl Into<String>,
+    ) where
+        L: LlmClient + 'static,
+    {
+        let session = session_id.into();
+        self.register_tool(
+            consolidate_session_schema(),
+            ToolSecurity::Safe,
+            move |_| {
+                let c = Arc::clone(&consolidator);
+                let sid = session.clone();
+                Box::pin(async move {
+                    match c.consolidate_session(&sid).await {
+                        Ok(Some(res)) => Ok(format!(
+                            "Sesión consolidada: resumen en '{}', {} datos nuevos en 01_Memory y {} rasgos actualizados en Personality.md.",
+                            res.daily_path.as_deref().unwrap_or("sin resumen diario"),
+                            res.facts_added,
+                            res.traits_added
+                        )),
+                        Ok(None) => Ok(
+                            "No hay suficientes turnos nuevos en la sesión actual para consolidar."
+                                .to_string(),
+                        ),
+                        Err(e) => Err(format!("No se pudo consolidar la sesión: {e}")),
+                    }
+                })
+            },
+        );
     }
 }
 

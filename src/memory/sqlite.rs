@@ -184,6 +184,12 @@ impl SqliteMemoryStore {
                 content,
                 tokenize = 'unicode61 remove_diacritics 2'
             );
+
+            CREATE TABLE IF NOT EXISTS consolidation_checkpoints (
+                session_id TEXT PRIMARY KEY,
+                last_turn_id INTEGER NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
             ",
         )
         .map_err(|e| MemoryError::MigrationError(e.to_string()))?;
@@ -449,6 +455,91 @@ impl SqliteMemoryStore {
             .query_row("SELECT COUNT(*) FROM vault_documents", [], |row| row.get(0))
             .map_err(|e| MemoryError::StorageError(e.to_string()))?;
         Ok(count as usize)
+    }
+
+    /// Returns the persisted last consolidated turn ID for `session` (`0` if never consolidated).
+    pub fn get_consolidation_watermark(&self, session: &str) -> Result<i64, MemoryError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT last_turn_id FROM consolidation_checkpoints WHERE session_id = ?1",
+                params![session],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        Ok(val.unwrap_or(0))
+    }
+
+    /// Persists the monotonic consolidation turn watermark for `session` across daemon restarts.
+    pub fn set_consolidation_watermark(
+        &self,
+        session: &str,
+        last_turn_id: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO consolidation_checkpoints (session_id, last_turn_id, updated_at)
+             VALUES (?1, ?2, CURRENT_TIMESTAMP)
+             ON CONFLICT(session_id) DO UPDATE SET
+               last_turn_id = MAX(consolidation_checkpoints.last_turn_id, excluded.last_turn_id),
+               updated_at = CURRENT_TIMESTAMP",
+            params![session, last_turn_id],
+        )
+        .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` oldest unprocessed conversation turns `(turn_id, ChatMessage)` strictly
+    /// newer than `after_id` for `session`, ordered chronologically ascending for lossless forward paging.
+    pub fn get_turns_since(
+        &self,
+        session: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, ChatMessage)>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, role, content FROM conversation_turns
+                 WHERE session_id = ?1 AND id > ?2
+                 ORDER BY id ASC LIMIT ?3",
+            )
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![session, after_id, limit as i64], |row| {
+                let id: i64 = row.get(0)?;
+                let role: String = row.get(1)?;
+                let content: String = row.get(2)?;
+                let msg = match role.as_str() {
+                    "user" => ChatMessage::user(content),
+                    "assistant" => ChatMessage::assistant(content),
+                    "system" => ChatMessage::system(content),
+                    _ => ChatMessage::tool(content),
+                };
+                Ok((id, msg))
+            })
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+
+        let mut turns = Vec::new();
+        for row in rows {
+            turns.push(row.map_err(|e| MemoryError::StorageError(e.to_string()))?);
+        }
+        Ok(turns)
     }
 
     /// Returns recorded tool execution audit entries `(tool_name, result, security_level, confirmed)`

@@ -1,9 +1,20 @@
 use crate::memory::error::MemoryError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Process-wide per-vault write mutex keyed by vault root so concurrent callers — even across
+/// independent `NaviVault` or `SessionConsolidator` instances — serialize daily and personality writes.
+fn vault_write_lock(root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 pub const IDENTITY_DIR: &str = "00_Identity";
 pub const MEMORY_DIR: &str = "01_Memory";
@@ -148,6 +159,264 @@ impl NaviVault {
         }
     }
 
+    /// Appends a timestamped session summary to `02_Daily/YYYY-MM-DD.md` without overwriting
+    /// existing entries, returning the vault-relative path.
+    pub fn append_daily_summary(&self, summary: &str) -> Result<String, MemoryError> {
+        let (path, _) = self.append_daily_summary_with_marker(summary, None)?;
+        Ok(path)
+    }
+
+    /// Appends a timestamped session summary to `02_Daily/YYYY-MM-DD.md` with optional idempotency
+    /// marker (`<!-- navi-batch: <marker> -->`) under a per-vault write lock and atomic file init.
+    /// Returns `(vault_relative_path, appended)`.
+    pub fn append_daily_summary_with_marker(
+        &self,
+        summary: &str,
+        dedup_marker: Option<&str>,
+    ) -> Result<(String, bool), MemoryError> {
+        let clean_summary = summary.trim();
+        if clean_summary.is_empty() {
+            return Err(MemoryError::VaultError(
+                "Daily summary must not be empty".to_string(),
+            ));
+        }
+
+        let daily_dir = self.root.join(DAILY_DIR);
+        std::fs::create_dir_all(&daily_dir).map_err(|e| {
+            MemoryError::VaultError(format!(
+                "Failed to ensure daily directory '{}': {e}",
+                daily_dir.display()
+            ))
+        })?;
+
+        let lock = vault_write_lock(&self.root);
+        let _guard = lock
+            .lock()
+            .map_err(|e| MemoryError::VaultError(format!("Vault write lock poisoned: {e}")))?;
+
+        let date = today_utc_ymd();
+        let time_hm = now_utc_hm();
+        let rel_path = format!("{DAILY_DIR}/{date}.md");
+        let abs_path = daily_dir.join(format!("{date}.md"));
+
+        let marker_comment = dedup_marker
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!("<!-- navi-batch: {m} -->"));
+
+        let entry_block = match marker_comment {
+            Some(ref comment) => {
+                format!("## Session ({time_hm} UTC)\n{comment}\n\n{clean_summary}\n")
+            }
+            None => format!("## Session ({time_hm} UTC)\n\n{clean_summary}\n"),
+        };
+
+        if abs_path.exists() {
+            let existing = std::fs::read_to_string(&abs_path).map_err(|e| {
+                MemoryError::VaultError(format!(
+                    "Failed to read daily log '{}': {e}",
+                    abs_path.display()
+                ))
+            })?;
+
+            if let Some(ref comment) = marker_comment
+                && existing.contains(comment.as_str())
+            {
+                return Ok((rel_path, false));
+            }
+
+            let separator = if existing.ends_with("\n\n") {
+                ""
+            } else if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&abs_path)
+                .map_err(|e| {
+                    MemoryError::VaultError(format!(
+                        "Failed to open daily log '{}' for append: {e}",
+                        abs_path.display()
+                    ))
+                })?;
+            file.write_all(format!("{separator}{entry_block}").as_bytes())
+                .map_err(|e| {
+                    MemoryError::VaultError(format!(
+                        "Failed to append daily summary to '{}': {e}",
+                        abs_path.display()
+                    ))
+                })?;
+            return Ok((rel_path, true));
+        }
+
+        // Write full initial daily note atomically via hidden sibling temp file + rename
+        // so no concurrent reader/appender can observe a half-written file.
+        let initial = format!(
+            "---\ntitle: \"Daily Log {date}\"\ndate: {date}\ntags: [daily, session]\n---\n\n# Daily Log — {date}\n\n{entry_block}"
+        );
+        atomic_write_file(&abs_path, initial.as_bytes())?;
+        Ok((rel_path, true))
+    }
+
+    /// Merges bounded, deduplicated traits strictly inside the `## Learned Context` section of
+    /// `00_Identity/Personality.md`, preserving YAML frontmatter and all sections before/after it.
+    /// Returns `(vault_relative_path, newly_added_count)`.
+    pub fn merge_learned_traits(
+        &self,
+        proposed: &[String],
+        max_traits: usize,
+    ) -> Result<(String, usize), MemoryError> {
+        const PLACEHOLDER: &str = "No consolidated session traits recorded yet.";
+        const MAX_TRAIT_CHARS: usize = 140;
+
+        let cap = max_traits.max(1);
+        let cleaned_proposed: Vec<String> = proposed
+            .iter()
+            .map(|raw| sanitize_trait_line(raw, MAX_TRAIT_CHARS))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if cleaned_proposed.is_empty() {
+            return Ok((PERSONALITY_REL_PATH.to_string(), 0));
+        }
+
+        let lock = vault_write_lock(&self.root);
+        let _guard = lock
+            .lock()
+            .map_err(|e| MemoryError::VaultError(format!("Vault write lock poisoned: {e}")))?;
+
+        let path = self.root.join(PERSONALITY_REL_PATH);
+        if !path.exists() {
+            self.bootstrap()?;
+        }
+
+        let current = std::fs::read_to_string(&path).map_err(|e| {
+            MemoryError::VaultError(format!("Failed to read '{}': {e}", path.display()))
+        })?;
+
+        // Preserve leading YAML frontmatter byte-for-byte and restrict heading search to body only.
+        let (raw_frontmatter, body) = split_frontmatter_raw(&current);
+        let lines: Vec<&str> = body.lines().collect();
+
+        // Find `## Learned Context` outside fenced code blocks in the Markdown body
+        let mut section_start = None;
+        let mut in_fence = false;
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence && trimmed.eq_ignore_ascii_case("## Learned Context") {
+                section_start = Some(idx);
+                break;
+            }
+        }
+
+        let (before_lines, existing_bullets, after_lines): (Vec<String>, Vec<String>, Vec<String>) =
+            if let Some(start_idx) = section_start {
+                let mut end_idx = lines.len();
+                let mut fence = false;
+                for (rel, line) in lines[start_idx + 1..].iter().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                        fence = !fence;
+                        continue;
+                    }
+                    if !fence && is_h1_or_h2_heading(line) {
+                        end_idx = start_idx + 1 + rel;
+                        break;
+                    }
+                }
+
+                let mut bullets = Vec::new();
+                for line in &lines[start_idx + 1..end_idx] {
+                    let trimmed = line.trim();
+                    if let Some(body_txt) = trimmed
+                        .strip_prefix("- ")
+                        .or_else(|| trimmed.strip_prefix("* "))
+                    {
+                        let body_txt = body_txt.trim();
+                        if !body_txt.is_empty() && !body_txt.eq_ignore_ascii_case(PLACEHOLDER) {
+                            bullets.push(body_txt.to_string());
+                        }
+                    }
+                }
+                let before = lines[..start_idx]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let after = lines[end_idx..].iter().map(|s| (*s).to_string()).collect();
+                (before, bullets, after)
+            } else {
+                let before = lines.iter().map(|s| (*s).to_string()).collect();
+                (before, Vec::new(), Vec::new())
+            };
+
+        let mut merged = existing_bullets;
+        let mut added = 0usize;
+        for trait_text in cleaned_proposed {
+            let norm = trait_text.to_lowercase();
+            if !merged.iter().any(|b| b.to_lowercase() == norm) {
+                merged.push(trait_text);
+                added += 1;
+            }
+        }
+
+        if added == 0 {
+            return Ok((PERSONALITY_REL_PATH.to_string(), 0));
+        }
+
+        if merged.len() > cap {
+            let excess = merged.len() - cap;
+            merged.drain(..excess);
+        }
+
+        let mut rebuilt = String::new();
+        rebuilt.push_str(raw_frontmatter);
+
+        let before_trimmed_end = before_lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let before_start = before_lines
+            .iter()
+            .position(|l| !l.trim().is_empty())
+            .unwrap_or(before_trimmed_end);
+
+        if before_start < before_trimmed_end {
+            if !raw_frontmatter.is_empty() && !raw_frontmatter.ends_with("\n\n") {
+                rebuilt.push('\n');
+            }
+            for line in &before_lines[before_start..before_trimmed_end] {
+                rebuilt.push_str(line);
+                rebuilt.push('\n');
+            }
+        }
+
+        if !rebuilt.is_empty() && !rebuilt.ends_with("\n\n") {
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str("## Learned Context\n");
+        for bullet in &merged {
+            rebuilt.push_str("- ");
+            rebuilt.push_str(bullet);
+            rebuilt.push('\n');
+        }
+        if !after_lines.is_empty() {
+            rebuilt.push('\n');
+            for line in &after_lines {
+                rebuilt.push_str(line);
+                rebuilt.push('\n');
+            }
+        }
+
+        atomic_write_file(&path, rebuilt.as_bytes())?;
+        Ok((PERSONALITY_REL_PATH.to_string(), added))
+    }
+
     /// Saves a new voice-dictated Markdown note into `03_Notes/<YYYY-MM-DD>-<slug>.md`
     /// without ever overwriting an existing note, returning its vault-relative path.
     pub fn save_note(
@@ -254,6 +523,11 @@ impl NaviVault {
             ))
         })?;
 
+        let lock = vault_write_lock(&self.root);
+        let _guard = lock
+            .lock()
+            .map_err(|e| MemoryError::VaultError(format!("Vault write lock poisoned: {e}")))?;
+
         let rel_path = format!("{MEMORY_DIR}/{cat_slug}.md");
         let abs_path = memory_dir.join(format!("{cat_slug}.md"));
         let date = today_utc_ymd();
@@ -314,59 +588,8 @@ impl NaviVault {
         let content = format!(
             "---\ntitle: \"Memory: {heading_title}\"\ntags: [memory, {cat_slug}]\n---\n\n# Memory: {heading_title}\n\n{bullet}\n"
         );
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&abs_path)
-        {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes()).map_err(|e| {
-                    MemoryError::VaultError(format!(
-                        "Failed to write memory file '{}': {e}",
-                        abs_path.display()
-                    ))
-                })?;
-                Ok((rel_path, true))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Single non-recursive append fallback if created concurrently
-                let existing = std::fs::read_to_string(&abs_path).map_err(|e| {
-                    MemoryError::VaultError(format!(
-                        "Failed to read memory file '{}': {e}",
-                        abs_path.display()
-                    ))
-                })?;
-                let target_norm = clean_fact.to_lowercase();
-                if existing
-                    .lines()
-                    .any(|line| strip_memory_bullet_prefix(line).to_lowercase() == target_norm)
-                {
-                    return Ok((rel_path, false));
-                }
-                let prefix = if existing.ends_with('\n') { "" } else { "\n" };
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .open(&abs_path)
-                    .map_err(|e| {
-                        MemoryError::VaultError(format!(
-                            "Failed to open memory file '{}' for append: {e}",
-                            abs_path.display()
-                        ))
-                    })?;
-                file.write_all(format!("{prefix}{bullet}\n").as_bytes())
-                    .map_err(|e| {
-                        MemoryError::VaultError(format!(
-                            "Failed to append fact to '{}': {e}",
-                            abs_path.display()
-                        ))
-                    })?;
-                Ok((rel_path, true))
-            }
-            Err(err) => Err(MemoryError::VaultError(format!(
-                "Failed to create memory file '{}': {err}",
-                abs_path.display()
-            ))),
-        }
+        atomic_write_file(&abs_path, content.as_bytes())?;
+        Ok((rel_path, true))
     }
 
     /// Resolves a vault-relative Markdown path safely, rejecting traversal and escaping symlinks.
@@ -844,6 +1067,106 @@ pub fn civil_from_unix_secs(secs: i64) -> (i32, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), MemoryError> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    std::fs::write(&tmp_path, bytes).map_err(|e| {
+        MemoryError::VaultError(format!(
+            "Failed to write temporary file '{}': {e}",
+            tmp_path.display()
+        ))
+    })?;
+    std::fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        MemoryError::VaultError(format!(
+            "Failed to atomically replace '{}': {e}",
+            target.display()
+        ))
+    })
+}
+
+fn split_frontmatter_raw(raw: &str) -> (&str, &str) {
+    let bom_len = if raw.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    };
+    let rest = &raw[bom_len..];
+    let open_len = if rest.starts_with("---\n") {
+        4
+    } else if rest.starts_with("---\r\n") {
+        5
+    } else {
+        return ("", raw);
+    };
+    let after_open = &rest[open_len..];
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            let split_at = bom_len + open_len + offset + line.len();
+            return (&raw[..split_at], &raw[split_at..]);
+        }
+        offset += line.len();
+    }
+    ("", raw)
+}
+
+fn is_h1_or_h2_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed == "#" || trimmed == "##"
+}
+
+/// Strips optional leading YAML frontmatter (`--- ... ---`), returning clean Markdown body text.
+pub fn strip_yaml_frontmatter(raw: &str) -> &str {
+    split_frontmatter(raw).1.trim()
+}
+
+fn sanitize_trait_line(raw: &str, max_chars: usize) -> String {
+    let single = sanitize_single_line(raw);
+    // Reject YAML frontmatter delimiters or Markdown headings BEFORE removing list bullet prefixes.
+    if single.starts_with("---") || single.starts_with("...") || single.starts_with('#') {
+        return String::new();
+    }
+    let stripped = single
+        .strip_prefix("- ")
+        .or_else(|| single.strip_prefix("* "))
+        .or_else(|| single.strip_prefix("• "))
+        .unwrap_or(&single)
+        .trim();
+    if stripped.is_empty()
+        || stripped.starts_with('#')
+        || stripped.starts_with("---")
+        || stripped.starts_with("...")
+    {
+        return String::new();
+    }
+    if stripped.chars().count() <= max_chars {
+        stripped.to_string()
+    } else {
+        stripped
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
 /// Returns current UTC date formatted as `YYYY-MM-DD` without external date crate overhead.
 pub fn today_utc_ymd() -> String {
     let secs = SystemTime::now()
@@ -852,6 +1175,18 @@ pub fn today_utc_ymd() -> String {
         .unwrap_or(0);
     let (y, m, d) = civil_from_unix_secs(secs);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Returns current UTC time formatted as `HH:MM`.
+pub fn now_utc_hm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    format!("{hour:02}:{minute:02}")
 }
 
 #[cfg(test)]
