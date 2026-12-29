@@ -182,3 +182,113 @@ async fn test_atspi_redacts_password_fields_and_bounds_deep_or_massive_trees() {
     assert!(!out.contains("SuperSecretPassword123!"));
     assert!(out.contains("[REDACTED]"));
 }
+
+#[tokio::test]
+async fn test_atspi_shared_pid_selects_exact_window_or_fails_gracefully_when_ambiguous() {
+    // Two Dolphin windows sharing the EXACT SAME PID (4120)
+    let niri = Arc::new(MockNiriClient::with_windows(vec![
+        NiriWindow {
+            id: 50,
+            title: Some("Alpha — Dolphin".to_string()),
+            app_id: Some("org.kde.dolphin".to_string()),
+            pid: Some(4120),
+            workspace_id: Some(1),
+            is_focused: true,
+        },
+        NiriWindow {
+            id: 51,
+            title: Some("Beta — Dolphin".to_string()),
+            app_id: Some("org.kde.dolphin".to_string()),
+            pid: Some(4120),
+            workspace_id: Some(2),
+            is_focused: false,
+        },
+        NiriWindow {
+            id: 52,
+            title: Some("Unmatched Title — Dolphin".to_string()),
+            app_id: Some("org.kde.dolphin".to_string()),
+            pid: Some(4120),
+            workspace_id: Some(3),
+            is_focused: false,
+        },
+    ]));
+
+    let atspi = Arc::new(MockAtspiClient::new());
+
+    let mut path_alpha = make_node(2, "text", "Location");
+    path_alpha.text = Some("/home/edward/alpha".to_string());
+    let mut path_beta = make_node(2, "text", "Location");
+    path_beta.text = Some("/home/edward/beta".to_string());
+
+    atspi.register_pid_tree(
+        4120,
+        "dolphin",
+        vec![
+            make_node(0, "application", "dolphin"),
+            make_node(1, "frame", "Alpha — Dolphin"),
+            path_alpha,
+            make_node(1, "frame", "Beta — Dolphin"),
+            path_beta,
+        ],
+    );
+
+    let handler = AtspiToolHandler::new(niri, atspi);
+
+    // 1. Selecting window 50 returns ONLY Alpha's subtree (never Beta!)
+    let alpha_out = handler
+        .inspect_ui_accessibility(r#"{"window_id":50}"#)
+        .await
+        .unwrap();
+    let alpha_json: serde_json::Value = serde_json::from_str(&alpha_out).unwrap();
+    assert_eq!(alpha_json["available"], true);
+    assert_eq!(alpha_json["active_paths"][0], "/home/edward/alpha");
+    assert!(!alpha_out.contains("/home/edward/beta"));
+
+    // 2. Selecting window 51 returns ONLY Beta's subtree (never Alpha!)
+    let beta_out = handler
+        .inspect_ui_accessibility(r#"{"window_id":51}"#)
+        .await
+        .unwrap();
+    let beta_json: serde_json::Value = serde_json::from_str(&beta_out).unwrap();
+    assert_eq!(beta_json["available"], true);
+    assert_eq!(beta_json["active_paths"][0], "/home/edward/beta");
+    assert!(!beta_out.contains("/home/edward/alpha"));
+
+    // 3. Selecting window 52 (shared PID with no matching AT-SPI2 frame) returns graceful unavailable!
+    let ambig_out = handler
+        .inspect_ui_accessibility(r#"{"window_id":52}"#)
+        .await
+        .unwrap();
+    let ambig_json: serde_json::Value = serde_json::from_str(&ambig_out).unwrap();
+    assert_eq!(ambig_json["available"], false);
+    assert_eq!(ambig_json["fallback_tool"], "inspect_window_visual");
+}
+
+#[test]
+fn test_atspi_unified_summary_budget_bounds_all_fields_combined() {
+    use navi::desktop::atspi::{AtspiInspectOptions, summarize_atspi_nodes};
+
+    // 12 selected items each 220 chars long would exceed 2400 chars if selected_items weren't budgeted!
+    let mut nodes = Vec::new();
+    for i in 0..12 {
+        let mut item = make_node(
+            2,
+            "list item",
+            &format!("Selected item {i:02} {}", "x".repeat(200)),
+        );
+        item.selected = true;
+        nodes.push(item);
+    }
+
+    let opts = AtspiInspectOptions {
+        max_summary_chars: 1000,
+        ..AtspiInspectOptions::default()
+    };
+    let snap = summarize_atspi_nodes("dolphin", 4120, &nodes, false, &opts);
+    assert!(snap.truncated);
+    assert!(
+        snap.total_summary_chars() <= 1000,
+        "Unified summary chars {} exceeded budget 1000",
+        snap.total_summary_chars()
+    );
+}

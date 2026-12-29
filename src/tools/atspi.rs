@@ -145,9 +145,12 @@ impl<N: NiriClient, A: AtspiClient> AtspiToolHandler<N, A> {
             .map_err(|e| e.to_string());
         };
 
+        let shared_pid = windows.iter().filter(|w| w.pid == Some(pid)).count() > 1;
         let options = AtspiInspectOptions {
             max_depth,
             max_nodes,
+            window_title: (!title.trim().is_empty()).then(|| title.to_string()),
+            shared_pid,
             ..AtspiInspectOptions::default()
         };
 
