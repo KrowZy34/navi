@@ -184,6 +184,12 @@ impl SqliteMemoryStore {
                 content,
                 tokenize = 'unicode61 remove_diacritics 2'
             );
+
+            CREATE TABLE IF NOT EXISTS consolidation_checkpoints (
+                session_id TEXT PRIMARY KEY,
+                last_turn_id INTEGER NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
             ",
         )
         .map_err(|e| MemoryError::MigrationError(e.to_string()))?;
@@ -451,8 +457,47 @@ impl SqliteMemoryStore {
         Ok(count as usize)
     }
 
-    /// Returns up to `limit` most recent conversation turns `(turn_id, ChatMessage)` strictly newer
-    /// than `after_id` for `session`, ordered chronologically ascending.
+    /// Returns the persisted last consolidated turn ID for `session` (`0` if never consolidated).
+    pub fn get_consolidation_watermark(&self, session: &str) -> Result<i64, MemoryError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT last_turn_id FROM consolidation_checkpoints WHERE session_id = ?1",
+                params![session],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        Ok(val.unwrap_or(0))
+    }
+
+    /// Persists the monotonic consolidation turn watermark for `session` across daemon restarts.
+    pub fn set_consolidation_watermark(
+        &self,
+        session: &str,
+        last_turn_id: i64,
+    ) -> Result<(), MemoryError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO consolidation_checkpoints (session_id, last_turn_id, updated_at)
+             VALUES (?1, ?2, CURRENT_TIMESTAMP)
+             ON CONFLICT(session_id) DO UPDATE SET
+               last_turn_id = MAX(consolidation_checkpoints.last_turn_id, excluded.last_turn_id),
+               updated_at = CURRENT_TIMESTAMP",
+            params![session, last_turn_id],
+        )
+        .map_err(|e| MemoryError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` oldest unprocessed conversation turns `(turn_id, ChatMessage)` strictly
+    /// newer than `after_id` for `session`, ordered chronologically ascending for lossless forward paging.
     pub fn get_turns_since(
         &self,
         session: &str,
@@ -469,11 +514,9 @@ impl SqliteMemoryStore {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, role, content FROM (
-                    SELECT id, role, content FROM conversation_turns
-                    WHERE session_id = ?1 AND id > ?2
-                    ORDER BY id DESC LIMIT ?3
-                ) ORDER BY id ASC",
+                "SELECT id, role, content FROM conversation_turns
+                 WHERE session_id = ?1 AND id > ?2
+                 ORDER BY id ASC LIMIT ?3",
             )
             .map_err(|e| MemoryError::StorageError(e.to_string()))?;
 

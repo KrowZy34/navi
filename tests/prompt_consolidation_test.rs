@@ -386,3 +386,247 @@ async fn test_consolidate_session_tool_wiring_and_malformed_llm_safety() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn test_consolidation_checkpoint_persists_across_restarts_and_drains_26_turns_chronologically()
+ {
+    let root = fresh_temp_vault("persist_batches");
+    let vault = Arc::new(NaviVault::new(&root));
+    vault.bootstrap().unwrap();
+
+    let db_path = root.join("memory.db");
+    let db_str = db_path.to_string_lossy().to_string();
+    let store = Arc::new(SqliteMemoryStore::new(&db_str).unwrap());
+    let sid = "daemon_session_active";
+
+    // Seed 26 short turns (> MAX_CONSOLIDATION_TURNS = 24) to verify forward chronological paging
+    for i in 1..=26 {
+        let role = if i % 2 == 1 { "user" } else { "assistant" };
+        store
+            .add_turn(sid, role, &format!("Turn marker T{i:02}"))
+            .unwrap();
+    }
+
+    let llm = MockLlmClient::new(vec![
+        Ok(ChatMessage::assistant(
+            r#"{"daily_summary":"Batch 1 summary.","facts":[],"personality_traits":[]}"#,
+        )),
+        Ok(ChatMessage::assistant(
+            r#"{"daily_summary":"Batch 2 summary.","facts":[],"personality_traits":[]}"#,
+        )),
+    ]);
+    let consolidator = SessionConsolidator::new(llm, Arc::clone(&vault), Arc::clone(&store));
+
+    let res = consolidator
+        .consolidate_session(sid)
+        .await
+        .unwrap()
+        .expect("should drain 26 turns in 2 chronological batches");
+    assert_eq!(res.batches_processed, 2);
+    assert_eq!(res.consolidated_up_to_turn_id, 26);
+
+    let daily_rel = res.daily_path.unwrap();
+    let daily_text = std::fs::read_to_string(root.join(&daily_rel)).unwrap();
+    assert!(daily_text.contains("Batch 1 summary."));
+    assert!(daily_text.contains("Batch 2 summary."));
+
+    // Reopen SQLite + reconstruct a brand-new SessionConsolidator (simulating daemon restart)
+    let reopened_store = Arc::new(SqliteMemoryStore::new(&db_str).unwrap());
+    assert_eq!(reopened_store.get_consolidation_watermark(sid).unwrap(), 26);
+    let restarted_llm = MockLlmClient::with_default_response(
+        r#"{"daily_summary":"DUPLICATE MUST NOT RUN","facts":[],"personality_traits":[]}"#,
+    );
+    let restarted_consolidator =
+        SessionConsolidator::new(restarted_llm, Arc::clone(&vault), reopened_store);
+
+    assert!(
+        restarted_consolidator
+            .consolidate_session(sid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let daily_after_restart = std::fs::read_to_string(root.join(&daily_rel)).unwrap();
+    assert!(!daily_after_restart.contains("DUPLICATE MUST NOT RUN"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_truncation_safe_batch_watermark_and_idempotent_retry_on_write_failure() {
+    let root = fresh_temp_vault("trunc_retry");
+    let vault = Arc::new(NaviVault::new(&root));
+    vault.bootstrap().unwrap();
+    let store = Arc::new(SqliteMemoryStore::in_memory().unwrap());
+    let sid = "trunc_session";
+
+    // 6 long turns under a tight 110-token transcript budget MUST split across multiple batches
+    // without advancing watermark past turns the LLM never saw!
+    for i in 1..=6 {
+        let role = if i % 2 == 1 { "user" } else { "assistant" };
+        let body = format!(
+            "Turn {i} detailed architecture discussion about PipeWire, Niri, and SQLite FTS5. "
+        )
+        .repeat(6);
+        store.add_turn(sid, role, &body).unwrap();
+    }
+
+    let llm = MockLlmClient::new(vec![
+        Ok(ChatMessage::assistant(
+            r#"{"daily_summary":"Part A.","facts":[],"personality_traits":[]}"#,
+        )),
+        Ok(ChatMessage::assistant(
+            r#"{"daily_summary":"Part B.","facts":[],"personality_traits":[]}"#,
+        )),
+        Ok(ChatMessage::assistant(
+            r#"{"daily_summary":"Part C.","facts":[],"personality_traits":[]}"#,
+        )),
+    ]);
+    let consolidator = SessionConsolidator::new(llm, Arc::clone(&vault), Arc::clone(&store))
+        .with_max_transcript_tokens(110);
+    let res = consolidator
+        .consolidate_session(sid)
+        .await
+        .unwrap()
+        .expect("should process multiple bounded batches");
+    assert!(res.batches_processed >= 2);
+    assert_eq!(res.consolidated_up_to_turn_id, 6);
+
+    // Verify daily summary marker deduplication makes retries 100% idempotent
+    let (p1, appended1) = vault
+        .append_daily_summary_with_marker("Retry safe summary.", Some("retry_session:1..=2"))
+        .unwrap();
+    let (p2, appended2) = vault
+        .append_daily_summary_with_marker("Rephrased on retry.", Some("retry_session:1..=2"))
+        .unwrap();
+    assert_eq!(p1, p2);
+    assert!(appended1);
+    assert!(!appended2);
+
+    // Inject a fact-write failure (`01_Memory/blocked.md` as directory) -> MUST error without
+    // advancing checkpoint or appending daily summary!
+    let sid_fail = "fail_session";
+    store
+        .add_turn(sid_fail, "user", "Remember blocked fact")
+        .unwrap();
+    store
+        .add_turn(sid_fail, "assistant", "Will try to save it")
+        .unwrap();
+    std::fs::create_dir_all(root.join("01_Memory/blocked.md")).unwrap();
+
+    let fail_llm = MockLlmClient::new(vec![Ok(ChatMessage::assistant(
+        r#"{"daily_summary":"Should not persist on failure.","facts":[{"fact":"Must not drop","category":"blocked"}],"personality_traits":[]}"#,
+    ))]);
+    let fail_consolidator =
+        SessionConsolidator::new(fail_llm, Arc::clone(&vault), Arc::clone(&store));
+    assert!(
+        fail_consolidator
+            .consolidate_session(sid_fail)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get_consolidation_watermark(sid_fail).unwrap(), 0);
+    let daily_text = std::fs::read_to_string(root.join(&p1)).unwrap();
+    assert!(!daily_text.contains("Should not persist on failure."));
+
+    // Remove the obstruction and retry -> succeeds cleanly once!
+    std::fs::remove_dir(root.join("01_Memory/blocked.md")).unwrap();
+    let retry_llm = MockLlmClient::new(vec![Ok(ChatMessage::assistant(
+        r#"{"daily_summary":"Succeeded after recovery.","facts":[{"fact":"Must not drop","category":"blocked"}],"personality_traits":[]}"#,
+    ))]);
+    let retry_consolidator =
+        SessionConsolidator::new(retry_llm, Arc::clone(&vault), Arc::clone(&store));
+    let ok_res = retry_consolidator
+        .consolidate_session(sid_fail)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_res.facts_added, 1);
+    assert!(store.get_consolidation_watermark(sid_fail).unwrap() > 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_personality_frontmatter_h1_boundary_trait_rejection_and_concurrent_vault_writes() {
+    let root = fresh_temp_vault("yaml_h1_conc");
+    let vault = NaviVault::new(&root);
+    vault.bootstrap().unwrap();
+
+    // Frontmatter contains a literal `## Learned Context` multiline YAML value AND body has `# Private Instructions` (H1) after the real section!
+    let tricky_personality = "\
+---
+title: Tricky Frontmatter
+template: |
+  ## Learned Context
+  Keep this YAML template intact.
+---
+
+# Navi Profile
+
+## Learned Context
+- Initial trait.
+
+# Private Instructions
+Keep this level-1 heading and its prose completely untouched!
+";
+    std::fs::write(root.join(PERSONALITY_REL_PATH), tricky_personality).unwrap();
+
+    // Propose a frontmatter-prefixed line (`--- title: Custom`) alongside a valid trait
+    let (_, added) = vault
+        .merge_learned_traits(
+            &[
+                "--- title: Custom".to_string(),
+                "- --- sneaky".to_string(),
+                "- Valid concise trait.".to_string(),
+            ],
+            8,
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+
+    let result = vault.read_personality().unwrap().unwrap();
+    assert!(result.contains("Keep this YAML template intact."));
+    assert!(result.contains("# Private Instructions"));
+    assert!(result.contains("Keep this level-1 heading and its prose completely untouched!"));
+    assert!(result.contains("- Valid concise trait."));
+    assert!(!result.contains("title: Custom"));
+    assert!(!result.contains("sneaky"));
+
+    // Concurrent writes across TWO SEPARATE `NaviVault` instances on the same root must not lose traits or daily entries!
+    let root_a = root.clone();
+    let root_b = root.clone();
+    let t1 = std::thread::spawn(move || {
+        let v = NaviVault::new(&root_a);
+        v.merge_learned_traits(&["Concurrent trait Alpha.".to_string()], 8)
+            .unwrap();
+        v.append_daily_summary("Concurrent daily Alpha.").unwrap();
+    });
+    let t2 = std::thread::spawn(move || {
+        let v = NaviVault::new(&root_b);
+        v.merge_learned_traits(&["Concurrent trait Beta.".to_string()], 8)
+            .unwrap();
+        v.append_daily_summary("Concurrent daily Beta.").unwrap();
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let after_conc = vault.read_personality().unwrap().unwrap();
+    assert!(after_conc.contains("- Concurrent trait Alpha."));
+    assert!(after_conc.contains("- Concurrent trait Beta."));
+
+    let daily_file = root.join(format!("02_Daily/{}.md", navi::memory::today_utc_ymd()));
+    let daily_after = std::fs::read_to_string(daily_file).unwrap();
+    assert!(daily_after.contains("Concurrent daily Alpha."));
+    assert!(daily_after.contains("Concurrent daily Beta."));
+
+    // CJK + emoji oversized Personality.md must stay strictly within 4k prompt budget
+    std::fs::write(root.join(PERSONALITY_REL_PATH), "漢字🙂".repeat(1000)).unwrap();
+    let store = Arc::new(SqliteMemoryStore::in_memory().unwrap());
+    let provider =
+        VaultPromptProvider::new(Arc::new(vault), store, PromptBudget::for_num_ctx(4096), 5);
+    let cjk_prompt = provider.build_system_prompt("test");
+    assert!(estimate_tokens(&cjk_prompt) <= 900);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

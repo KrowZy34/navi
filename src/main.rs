@@ -34,7 +34,7 @@ use navi::tools::policy::{ConfirmationBroker, FsmConfirmationGate, PolicyEngine}
 use navi::tools::registry::LiveToolRegistry;
 use navi::tools::traits::ToolSecurity;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -143,26 +143,55 @@ fn spawn_prewarm(
 
 const DAEMON_SESSION_ID: &str = "daemon_session_active";
 
-fn spawn_live_session_close(
+#[derive(Clone)]
+struct LiveCloseContext {
     llm: Arc<OllamaLlmClient>,
     consolidator: Arc<SessionConsolidator<OllamaLlmClient>>,
-    session_id: &'static str,
+    fsm: Arc<Mutex<DaemonFsm>>,
+    live_mode: Arc<AtomicBool>,
+    session_epoch: Arc<AtomicU64>,
     unload_enabled: bool,
-) {
+}
+
+fn should_unload_after_close(
+    live_active: bool,
+    state: State,
+    current_epoch: u64,
+    close_epoch: u64,
+) -> bool {
+    !live_active && state == State::Idle && current_epoch == close_epoch
+}
+
+fn spawn_live_session_close(ctx: LiveCloseContext, session_id: &'static str) {
+    let close_epoch = ctx.session_epoch.load(Ordering::SeqCst);
     tokio::spawn(async move {
-        match consolidator.consolidate_session(session_id).await {
+        match ctx.consolidator.consolidate_session(session_id).await {
             Ok(Some(res)) => info!(
-                "Live session consolidated (daily={:?}, facts_added={}, traits_added={}, up_to_turn={})",
-                res.daily_path, res.facts_added, res.traits_added, res.consolidated_up_to_turn_id
+                "Live session consolidated (daily={:?}, facts_added={}, traits_added={}, batches={}, up_to_turn={})",
+                res.daily_path,
+                res.facts_added,
+                res.traits_added,
+                res.batches_processed,
+                res.consolidated_up_to_turn_id
             ),
             Ok(None) => {}
             Err(err) => warn!("Live session consolidation failed (non-fatal): {}", err),
         }
-        if unload_enabled {
-            if let Err(err) = llm.unload().await {
-                warn!("Failed to unload LLM VRAM: {}", err);
+        if ctx.unload_enabled {
+            let current_state = ctx.fsm.lock().await.state();
+            let live_active = ctx.live_mode.load(Ordering::SeqCst);
+            let current_epoch = ctx.session_epoch.load(Ordering::SeqCst);
+            if should_unload_after_close(live_active, current_state, current_epoch, close_epoch) {
+                if let Err(err) = ctx.llm.unload().await {
+                    warn!("Failed to unload LLM VRAM: {}", err);
+                } else {
+                    info!("LLM unloaded from VRAM (keep_alive=0)");
+                }
             } else {
-                info!("LLM unloaded from VRAM (keep_alive=0)");
+                info!(
+                    "Skipping delayed LLM unload because a newer voice/Live session is active (state={:?}, live={}, epoch={}/{}).",
+                    current_state, live_active, current_epoch, close_epoch
+                );
             }
         }
     });
@@ -190,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_state_rx = fsm.subscribe();
     let fsm = Arc::new(Mutex::new(fsm));
     let live_mode = Arc::new(AtomicBool::new(false));
+    let session_epoch = Arc::new(AtomicU64::new(0));
     info!("FSM initialized in state: {:?}", initial_state);
 
     // Spawn state change observer and atomic state cache updater
@@ -362,6 +392,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register natural-language Live conversation mode toggle tool
     let live_flag_tool = Arc::clone(&live_mode);
+    let epoch_tool = Arc::clone(&session_epoch);
     let llm_tool = Arc::clone(&llm_lifecycle);
     let keep_idle_tool = config.llm.keep_alive_idle.clone();
     let keep_live_tool = config.llm.keep_alive_live.clone();
@@ -388,6 +419,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::from_str(args).map_err(|e| format!("Invalid JSON: {}", e))?;
             match parsed["mode"].as_str() {
                 Some("live") => {
+                    epoch_tool.fetch_add(1, Ordering::SeqCst);
                     live_flag_tool.store(true, Ordering::SeqCst);
                     llm_tool.set_keep_alive(&keep_live_tool);
                     Ok("Modo conversación continua (Live) activado.".to_string())
@@ -493,6 +525,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let live_close_ctx = LiveCloseContext {
+        llm: Arc::clone(&llm_lifecycle),
+        consolidator: Arc::clone(&session_consolidator),
+        fsm: Arc::clone(&fsm),
+        live_mode: Arc::clone(&live_mode),
+        session_epoch: Arc::clone(&session_epoch),
+        unload_enabled: config.llm.unload_on_live_exit,
+    };
+
     // Inbound IPC Command Handler
     let (ipc_cmd_tx, mut ipc_cmd_rx) = mpsc::channel::<IpcCommand>(32);
 
@@ -500,18 +541,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_cmd = Arc::clone(&active_turn_cancel);
     let broker_cmd = Arc::clone(&confirmation_broker);
     let live_cmd = Arc::clone(&live_mode);
+    let epoch_cmd = Arc::clone(&session_epoch);
     let llm_cmd = Arc::clone(&llm_lifecycle);
-    let consolidator_cmd = Arc::clone(&session_consolidator);
+    let close_cmd = live_close_ctx.clone();
     let prewarm_cmd = config.llm.prewarm_on_listening;
     let keep_idle_cmd = config.llm.keep_alive_idle.clone();
     let keep_live_cmd = config.llm.keep_alive_live.clone();
-    let unload_live_cmd = config.llm.unload_on_live_exit;
 
     tokio::spawn(async move {
         while let Some(cmd) = ipc_cmd_rx.recv().await {
             match cmd {
                 IpcCommand::TriggerWake => {
                     info!("IPC command 'trigger_wake' received");
+                    epoch_cmd.fetch_add(1, Ordering::SeqCst);
                     broker_cmd.cancel_active("trigger_wake_override");
                     cancel_active_turn(&cancel_cmd).await;
                     let mut locked = fsm_cmd.lock().await;
@@ -543,13 +585,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = locked.dispatch(Event::Timeout);
                         }
                     }
+                    drop(locked);
                     if was_live {
-                        spawn_live_session_close(
-                            Arc::clone(&llm_cmd),
-                            Arc::clone(&consolidator_cmd),
-                            DAEMON_SESSION_ID,
-                            unload_live_cmd,
-                        );
+                        spawn_live_session_close(close_cmd.clone(), DAEMON_SESSION_ID);
                     }
                 }
                 IpcCommand::Confirm => {
@@ -581,6 +619,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 IpcCommand::SetLiveMode { enabled } => {
                     info!("IPC command 'set_live_mode' received (enabled={})", enabled);
+                    if enabled {
+                        epoch_cmd.fetch_add(1, Ordering::SeqCst);
+                    }
                     live_cmd.store(enabled, Ordering::SeqCst);
                     if enabled {
                         llm_cmd.set_keep_alive(&keep_live_cmd);
@@ -607,12 +648,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             State::Idle => Ok(State::Idle),
                             _ => locked.dispatch(Event::Timeout),
                         };
-                        spawn_live_session_close(
-                            Arc::clone(&llm_cmd),
-                            Arc::clone(&consolidator_cmd),
-                            DAEMON_SESSION_ID,
-                            unload_live_cmd,
-                        );
+                        drop(locked);
+                        spawn_live_session_close(close_cmd.clone(), DAEMON_SESSION_ID);
                     }
                 }
                 IpcCommand::GetState => {}
@@ -640,8 +677,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_ingest = Arc::clone(&active_turn_cancel);
     let broker_ingest = Arc::clone(&confirmation_broker);
     let live_ingest = Arc::clone(&live_mode);
+    let epoch_ingest = Arc::clone(&session_epoch);
     let llm_ingest = Arc::clone(&llm_lifecycle);
-    let consolidator_ingest = Arc::clone(&session_consolidator);
+    let close_ingest = live_close_ctx.clone();
 
     let wake_phrase = config.wakeword.phrase.clone();
     let max_recent_turns = config.memory.max_recent_turns;
@@ -649,7 +687,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prewarm_enabled = config.llm.prewarm_on_listening;
     let keep_alive_idle = config.llm.keep_alive_idle.clone();
     let keep_alive_live = config.llm.keep_alive_live.clone();
-    let unload_on_live_exit = config.llm.unload_on_live_exit;
     let live_idle_timeout =
         std::time::Duration::from_secs(config.live_mode.idle_timeout_secs as u64);
     let barge_in_enabled = config.live_mode.barge_in_enabled;
@@ -729,6 +766,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             let mut locked = fsm_ingest.lock().await;
                             if locked.dispatch(Event::WakeWordDetected).is_ok() {
+                                epoch_ingest.fetch_add(1, Ordering::SeqCst);
                                 spawn_prewarm(
                                     Arc::clone(&llm_ingest),
                                     prewarm_enabled,
@@ -758,6 +796,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cancel_active_turn(&cancel_ingest).await;
                             let mut locked = fsm_ingest.lock().await;
                             if locked.dispatch(Event::WakeWordDetected).is_ok() {
+                                epoch_ingest.fetch_add(1, Ordering::SeqCst);
                                 accumulator.clear();
                                 vad_chunk_buffer.clear();
                                 vad_detector.reset();
@@ -781,13 +820,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             llm_ingest.set_keep_alive(&keep_alive_idle);
                             let mut locked = fsm_ingest.lock().await;
                             let _ = locked.dispatch(Event::Timeout);
+                            drop(locked);
                             last_state = State::Idle;
-                            spawn_live_session_close(
-                                Arc::clone(&llm_ingest),
-                                Arc::clone(&consolidator_ingest),
-                                session_id,
-                                unload_on_live_exit,
-                            );
+                            spawn_live_session_close(close_ingest.clone(), session_id);
                             break;
                         }
 
@@ -820,13 +855,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         llm_ingest.set_keep_alive(&keep_alive_idle);
                                         let mut locked = fsm_ingest.lock().await;
                                         let _ = locked.dispatch(Event::Timeout);
+                                        drop(locked);
                                         last_state = State::Idle;
                                         if was_live {
                                             spawn_live_session_close(
-                                                Arc::clone(&llm_ingest),
-                                                Arc::clone(&consolidator_ingest),
+                                                close_ingest.clone(),
                                                 session_id,
-                                                unload_on_live_exit,
                                             );
                                         }
                                         break;
@@ -860,8 +894,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let sink_task = Arc::clone(&sink_ingest);
                                     let live_task = Arc::clone(&live_ingest);
                                     let llm_task = Arc::clone(&llm_ingest);
-                                    let consolidator_task = Arc::clone(&consolidator_ingest);
-                                    let unload_exit = unload_on_live_exit;
+                                    let close_task = close_ingest.clone();
                                     let keep_idle_task = keep_alive_idle.clone();
 
                                     tokio::spawn(async move {
@@ -883,12 +916,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     llm_task.set_keep_alive(&keep_idle_task);
                                                     let mut locked = fsm_task.lock().await;
                                                     let _ = locked.dispatch(Event::Timeout);
+                                                    drop(locked);
                                                     if was_live {
                                                         spawn_live_session_close(
-                                                            Arc::clone(&llm_task),
-                                                            Arc::clone(&consolidator_task),
+                                                            close_task.clone(),
                                                             session_id,
-                                                            unload_exit,
                                                         );
                                                     }
                                                 }
@@ -902,12 +934,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     llm_task.set_keep_alive(&keep_idle_task);
                                                     let mut locked = fsm_task.lock().await;
                                                     let _ = locked.dispatch(Event::Timeout);
+                                                    drop(locked);
                                                     if was_live {
                                                         spawn_live_session_close(
-                                                            Arc::clone(&llm_task),
-                                                            Arc::clone(&consolidator_task),
+                                                            close_task.clone(),
                                                             session_id,
-                                                            unload_exit,
                                                         );
                                                     }
                                                 }
@@ -1033,35 +1064,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
 
                                         let is_live_now = live_task.load(Ordering::SeqCst);
-                                        if was_live_before && !is_live_now {
-                                            llm_task.set_keep_alive(&keep_idle_task);
-                                            spawn_live_session_close(
-                                                Arc::clone(&llm_task),
-                                                Arc::clone(&consolidator_task),
-                                                session_id,
-                                                unload_exit,
-                                            );
-                                        }
-
-                                        let mut locked = fsm_task.lock().await;
-                                        if entered_speaking {
-                                            if is_live_now {
-                                                let _ = locked.dispatch(Event::ContinueListening);
+                                        let mut trigger_live_close = false;
+                                        {
+                                            let mut locked = fsm_task.lock().await;
+                                            if entered_speaking {
+                                                if is_live_now {
+                                                    let _ =
+                                                        locked.dispatch(Event::ContinueListening);
+                                                } else {
+                                                    let _ =
+                                                        locked.dispatch(Event::PlaybackComplete);
+                                                    if was_live_before {
+                                                        llm_task.set_keep_alive(&keep_idle_task);
+                                                        trigger_live_close = true;
+                                                    }
+                                                }
                                             } else {
-                                                let _ = locked.dispatch(Event::PlaybackComplete);
+                                                if is_live_now || was_live_before {
+                                                    live_task.store(false, Ordering::SeqCst);
+                                                    llm_task.set_keep_alive(&keep_idle_task);
+                                                    trigger_live_close = true;
+                                                }
+                                                let _ = locked.dispatch(Event::Timeout);
                                             }
-                                        } else {
-                                            if is_live_now {
-                                                live_task.store(false, Ordering::SeqCst);
-                                                llm_task.set_keep_alive(&keep_idle_task);
-                                                spawn_live_session_close(
-                                                    Arc::clone(&llm_task),
-                                                    Arc::clone(&consolidator_task),
-                                                    session_id,
-                                                    unload_exit,
-                                                );
-                                            }
-                                            let _ = locked.dispatch(Event::Timeout);
+                                        }
+                                        if trigger_live_close {
+                                            spawn_live_session_close(
+                                                close_task.clone(),
+                                                session_id,
+                                            );
                                         }
                                     });
 
@@ -1146,4 +1177,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ingestion_worker.abort();
     info!("Navi daemon shut down cleanly.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_delayed_live_unload_skips_when_new_session_started() {
+        // Still idle at the exact epoch of close -> unload allowed
+        assert!(should_unload_after_close(false, State::Idle, 3, 3));
+        // A new Live session or wake occurred while consolidation ran -> MUST NOT unload!
+        assert!(!should_unload_after_close(true, State::Idle, 3, 3));
+        assert!(!should_unload_after_close(false, State::Listening, 3, 3));
+        assert!(!should_unload_after_close(false, State::Idle, 4, 3));
+    }
 }
